@@ -94,9 +94,10 @@ jobs:
             src-tauri/target/release/bundle/**/*.exe
             src-tauri/target/release/bundle/**/*.dmg
             src-tauri/target/release/bundle/**/*.deb
-            src-tauri/target/release/bundle/**/*.AppImage
+            src-tauri/target/release/bundle/appimage/*.AppImage
             src-tauri/target/release/bundle/**/*.rpm
-            src-tauri/target/release/bundle/**/*.tar.gz
+            src-tauri/target/release/bundle/pacman/*.tar.gz
+            src-tauri/target/release/bundle/macos/*.tar.gz
           if-no-files-found: error
           retention-days: 7
 
@@ -165,6 +166,8 @@ jobs:
           find artifacts -type f \
             \( -name '*.msi' -o -name '*.exe' -o -name '*.dmg' -o -name '*.deb' \
                -o -name '*.AppImage' -o -name '*.rpm' -o -name '*.tar.gz' \) \
+            ! -path '*/appimage/tools/*' \
+            ! -name 'control.tar.gz' ! -name 'data.tar.gz' \
             -exec cp -t release/ {} +
           ls -la release
           test "$(find release -type f | wc -l)" -gt 0
@@ -178,4 +181,7 @@ jobs:
           draft: false
           prerelease: ${{ steps.release.outputs.prerelease == 'true' }}
           files: release/*
-          fail_on_no_files: true
+          # Rolling nightly reuses one release, so same-named assets from the
+          # previous commit must be overwritten rather than failing/conflicting.
+          overwrite_files: true
+          fail_on_unmatched_files: true
