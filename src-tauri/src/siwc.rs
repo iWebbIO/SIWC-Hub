@@ -1,0 +1,512 @@
+use crate::models::{
+    AccountHealth, AccountProfile, ModelInfo, SIWC_AGENT_NAME_HINT, SIWC_AUTHORIZE_URL,
+    SIWC_DYNAMIC_CLIENT_ID, SIWC_FULL_SCOPES, SIWC_ISSUER, SIWC_JWKS_URL, SIWC_PLAN_SCOPE,
+    SIWC_RESOURCE, SIWC_REVOKE_URL, SIWC_TOKEN_URL,
+};
+use axum::extract::{Query, State};
+use axum::response::Html;
+use axum::routing::get;
+use axum::Router;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use chrono::{DateTime, Duration, Utc};
+use jsonwebtoken::{decode, decode_header, jwk::JwkSet, Algorithm, DecodingKey, Validation};
+use rand::RngCore;
+use reqwest::Client;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use tokio::net::TcpListener;
+use tokio::sync::{oneshot, Mutex};
+use url::Url;
+use uuid::Uuid;
+
+#[derive(Debug, thiserror::Error)]
+pub enum SiwcError {
+    #[error("HTTP error: {0}")]
+    Http(#[from] reqwest::Error),
+    #[error("OAuth callback error: {0}")]
+    OAuth(String),
+    #[error("ID token verification failed: {0}")]
+    IdToken(String),
+    #[error("Token refresh failed ({code}): {message}")]
+    RefreshFailed { code: String, message: String },
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("Sign-in timed out before browser callback arrived")]
+    Timeout,
+}
+
+#[derive(Debug, Deserialize)]
+struct CallbackQuery {
+    code: Option<String>,
+    state: Option<String>,
+    client_id: Option<String>,
+    error: Option<String>,
+    error_description: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TokenResponse {
+    access_token: String,
+    refresh_token: Option<String>,
+    id_token: Option<String>,
+    token_type: Option<String>,
+    expires_in: Option<i64>,
+    scope: Option<String>,
+    earliest_refresh_at: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TokenErrorResponse {
+    error: Option<String>,
+    error_description: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct IdTokenClaims {
+    sub: String,
+    email: Option<String>,
+    name: Option<String>,
+    picture: Option<String>,
+    nonce: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ModelsApiResponse {
+    #[serde(default)]
+    models: Vec<RawModelEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawModelEntry {
+    slug: String,
+    display_name: Option<String>,
+    visibility: Option<String>,
+}
+
+pub struct AuthFlowRequest {
+    pub host_id: String,
+    pub existing: Option<AccountProfile>,
+    pub force_consent: bool,
+}
+
+pub struct PendingAuthFlow {
+    pub authorize_url: String,
+    pub redirect_uri: String,
+    pub state: String,
+    pub nonce: String,
+    pub code_verifier: String,
+    pub expected_client_id: Option<String>,
+    pub existing_profile: Option<AccountProfile>,
+    pub rx: oneshot::Receiver<CallbackQuery>,
+}
+
+fn random_b64url(num_bytes: usize) -> String {
+    let mut buf = vec![0u8; num_bytes];
+    rand::thread_rng().fill_bytes(&mut buf);
+    URL_SAFE_NO_PAD.encode(buf)
+}
+
+fn pkce_challenge_s256(verifier: &str) -> String {
+    let digest = Sha256::digest(verifier.as_bytes());
+    URL_SAFE_NO_PAD.encode(digest)
+}
+
+/// Binds an ephemeral RFC 8252 loopback callback listener strictly on 127.0.0.1:/auth/callback
+/// and builds the SIWC-OSS authorization URL.
+pub async fn start_auth_flow(req: AuthFlowRequest) -> Result<PendingAuthFlow, SiwcError> {
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
+    let port = listener.local_addr()?.port();
+    let redirect_uri = format!("http://127.0.0.1:{}/auth/callback", port);
+
+    let state = random_b64url(24);
+    let nonce = random_b64url(24);
+    let code_verifier = random_b64url(48);
+    let code_challenge = pkce_challenge_s256(&code_verifier);
+
+    let mut url = Url::parse(SIWC_AUTHORIZE_URL).expect("static authorize URL is valid");
+    {
+        let mut q = url.query_pairs_mut();
+        if let Some(existing) = &req.existing {
+            q.append_pair("client_id", &existing.client_id);
+            if !existing.id_token.is_empty() {
+                q.append_pair("id_token_hint", &existing.id_token);
+            }
+            if !existing.email.is_empty() {
+                q.append_pair("login_hint", &existing.email);
+            }
+            if req.force_consent {
+                q.append_pair("prompt", "consent");
+            }
+        } else {
+            q.append_pair("client_id", SIWC_DYNAMIC_CLIENT_ID);
+            q.append_pair("agent_name_hint", SIWC_AGENT_NAME_HINT);
+        }
+        q.append_pair("ext_agent_host_id", &req.host_id);
+        q.append_pair("response_type", "code");
+        q.append_pair("redirect_uri", &redirect_uri);
+        q.append_pair("scope", SIWC_FULL_SCOPES);
+        q.append_pair("resource", SIWC_RESOURCE);
+        q.append_pair("state", &state);
+        q.append_pair("nonce", &nonce);
+        q.append_pair("code_challenge", &code_challenge);
+        q.append_pair("code_challenge_method", "S256");
+    }
+
+    let (tx, rx) = oneshot::channel::<CallbackQuery>();
+    let tx_holder = Arc::new(Mutex::new(Some(tx)));
+
+    let app = Router::new()
+        .route("/auth/callback", get(handle_callback))
+        .with_state(tx_holder);
+
+    tokio::spawn(async move {
+        let server = axum::serve(listener, app);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(300), server).await;
+    });
+
+    Ok(PendingAuthFlow {
+        authorize_url: url.to_string(),
+        redirect_uri,
+        state,
+        nonce,
+        code_verifier,
+        expected_client_id: req.existing.as_ref().map(|a| a.client_id.clone()),
+        existing_profile: req.existing,
+        rx,
+    })
+}
+
+async fn handle_callback(
+    State(tx_holder): State<Arc<Mutex<Option<oneshot::Sender<CallbackQuery>>>>>,
+    Query(query): Query<CallbackQuery>,
+) -> Html<String> {
+    let ok = query.error.is_none() && query.code.is_some();
+    if let Some(tx) = tx_holder.lock().await.take() {
+        let _ = tx.send(query);
+    }
+    if ok {
+        Html(
+            r#"<!doctype html><html><body style="font-family:system-ui,-apple-system,sans-serif;background:#0b0f14;color:#e6edf3;display:grid;place-items:center;height:100vh;margin:0">
+            <div style="text-align:center;max-width:420px;padding:32px;border:1px solid #1f2937;border-radius:14px;background:#111827">
+              <h2 style="margin:0 0 8px">Connected to SIWC Hub</h2>
+              <p style="color:#9ca3af;margin:0">Authentication completed. You can close this browser tab and return to SIWC Hub.</p>
+            </div></body></html>"#
+                .to_string(),
+        )
+    } else {
+        Html(
+            r#"<!doctype html><html><body style="font-family:system-ui,-apple-system,sans-serif;background:#0b0f14;color:#e6edf3;display:grid;place-items:center;height:100vh;margin:0">
+            <div style="text-align:center;max-width:420px;padding:32px;border:1px solid #7f1d1d;border-radius:14px;background:#111827">
+              <h2 style="margin:0 0 8px;color:#f87171">Sign-in not completed</h2>
+              <p style="color:#9ca3af;margin:0">Return to SIWC Hub for details.</p>
+            </div></body></html>"#
+                .to_string(),
+        )
+    }
+}
+
+/// Waits for the loopback callback, validates state & client_id, exchanges the code,
+/// verifies the RS256 ID token against OpenAI JWKS, and returns the AccountProfile.
+pub async fn complete_auth_flow(
+    http: &Client,
+    pending: PendingAuthFlow,
+) -> Result<AccountProfile, SiwcError> {
+    let cb = tokio::time::timeout(std::time::Duration::from_secs(300), pending.rx)
+        .await
+        .map_err(|_| SiwcError::Timeout)?
+        .map_err(|_| SiwcError::OAuth("Callback channel closed".to_string()))?;
+
+    if cb.state.as_deref() != Some(pending.state.as_str()) {
+        return Err(SiwcError::OAuth("OAuth state mismatch".to_string()));
+    }
+    if let Some(err) = cb.error {
+        let desc = cb.error_description.unwrap_or_default();
+        return Err(SiwcError::OAuth(format!("{}: {}", err, desc)));
+    }
+    let code = cb
+        .code
+        .ok_or_else(|| SiwcError::OAuth("Missing authorization code".to_string()))?;
+
+    // Determine issued client_id per SIWC-OSS contract:
+    // - New registration MUST return an issued client_id (never dynamic_agent_client).
+    // - Reauthorization reuses the saved client_id and rejects a mismatched client_id.
+    let issued_client_id = match (&pending.expected_client_id, cb.client_id) {
+        (None, Some(cid)) if !cid.is_empty() && cid != SIWC_DYNAMIC_CLIENT_ID => cid,
+        (None, _) => {
+            return Err(SiwcError::OAuth(
+                "New registration callback did not return a valid issued client_id".to_string(),
+            ))
+        }
+        (Some(expected), Some(returned)) if &returned != expected => {
+            return Err(SiwcError::OAuth(
+                "Callback client_id did not match saved account registration".to_string(),
+            ))
+        }
+        (Some(expected), _) => expected.clone(),
+    };
+
+    let form = [
+        ("grant_type", "authorization_code"),
+        ("client_id", issued_client_id.as_str()),
+        ("code", code.as_str()),
+        ("code_verifier", pending.code_verifier.as_str()),
+        ("redirect_uri", pending.redirect_uri.as_str()),
+        ("resource", SIWC_RESOURCE),
+    ];
+
+    let resp = http.post(SIWC_TOKEN_URL).form(&form).send().await?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(SiwcError::OAuth(format!(
+            "Token exchange failed (HTTP {}): {}",
+            status, body
+        )));
+    }
+    let tok: TokenResponse = resp.json().await?;
+    let id_token = tok.id_token.ok_or_else(|| {
+        SiwcError::IdToken("Token response missing required id_token".to_string())
+    })?;
+
+    let claims = verify_id_token(http, &id_token, &issued_client_id, &pending.nonce).await?;
+
+    // For returning accounts, confirm verified subject matches before replacing credentials.
+    if let Some(existing) = &pending.existing_profile {
+        if existing.subject != claims.sub {
+            return Err(SiwcError::IdToken(
+                "Verified ID token subject does not match the selected account".to_string(),
+            ));
+        }
+    }
+
+    let scopes: Vec<String> = tok
+        .scope
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(String::from)
+        .collect();
+    let plan_usage_enabled = scopes.iter().any(|s| s == SIWC_PLAN_SCOPE);
+
+    let now = Utc::now();
+    let expires_in = tok.expires_in.unwrap_or(3600);
+    let expires_at = now + Duration::seconds(expires_in);
+    let earliest_refresh_at = tok
+        .earliest_refresh_at
+        .and_then(|ts| DateTime::<Utc>::from_timestamp(ts, 0));
+
+    let models = if plan_usage_enabled {
+        fetch_models(http, &tok.access_token)
+            .await
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    let health = if plan_usage_enabled {
+        AccountHealth::Ready
+    } else {
+        AccountHealth::NoPlanScope
+    };
+
+    Ok(AccountProfile {
+        id: pending
+            .existing_profile
+            .as_ref()
+            .map(|a| a.id.clone())
+            .unwrap_or_else(|| Uuid::new_v4().to_string()),
+        client_id: issued_client_id,
+        issuer: SIWC_ISSUER.to_string(),
+        subject: claims.sub,
+        email: claims.email.unwrap_or_else(|| "unknown@chatgpt".to_string()),
+        name: claims.name,
+        picture: claims.picture,
+        id_token,
+        access_token: tok.access_token,
+        refresh_token: tok.refresh_token.or_else(|| {
+            pending
+                .existing_profile
+                .as_ref()
+                .and_then(|a| a.refresh_token.clone())
+        }),
+        token_type: tok.token_type.unwrap_or_else(|| "Bearer".to_string()),
+        expires_at,
+        earliest_refresh_at,
+        scopes,
+        plan_usage_enabled,
+        health,
+        last_error: None,
+        cooldown_until: None,
+        models,
+        created_at: pending
+            .existing_profile
+            .as_ref()
+            .map(|a| a.created_at)
+            .unwrap_or(now),
+        updated_at: now,
+    })
+}
+
+async fn verify_id_token(
+    http: &Client,
+    id_token: &str,
+    expected_client_id: &str,
+    expected_nonce: &str,
+) -> Result<IdTokenClaims, SiwcError> {
+    let header = decode_header(id_token).map_err(|e| SiwcError::IdToken(e.to_string()))?;
+    let kid = header
+        .kid
+        .ok_or_else(|| SiwcError::IdToken("ID token missing kid header".to_string()))?;
+
+    let jwks: JwkSet = http.get(SIWC_JWKS_URL).send().await?.json().await?;
+    let jwk = jwks
+        .find(&kid)
+        .ok_or_else(|| SiwcError::IdToken(format!("No matching JWKS key for kid={}", kid)))?;
+
+    let decoding_key =
+        DecodingKey::from_jwk(jwk).map_err(|e| SiwcError::IdToken(e.to_string()))?;
+
+    let mut validation = Validation::new(Algorithm::RS256);
+    validation.set_issuer(&[SIWC_ISSUER]);
+    validation.set_audience(&[expected_client_id]);
+
+    let token_data = decode::<IdTokenClaims>(id_token, &decoding_key, &validation)
+        .map_err(|e| SiwcError::IdToken(e.to_string()))?;
+
+    if token_data.claims.nonce.as_deref() != Some(expected_nonce) {
+        return Err(SiwcError::IdToken("ID token nonce mismatch".to_string()));
+    }
+
+    Ok(token_data.claims)
+}
+
+/// Refreshes an account's access token and atomically rotates its 30-day refresh token.
+pub async fn refresh_account_tokens(
+    http: &Client,
+    account: &AccountProfile,
+) -> Result<AccountProfile, SiwcError> {
+    let refresh_token = account.refresh_token.as_deref().ok_or_else(|| {
+        SiwcError::RefreshFailed {
+            code: "missing_refresh_token".to_string(),
+            message: "No refresh token saved; sign in again".to_string(),
+        }
+    })?;
+
+    let form = [
+        ("grant_type", "refresh_token"),
+        ("client_id", account.client_id.as_str()),
+        ("refresh_token", refresh_token),
+        ("resource", SIWC_RESOURCE),
+    ];
+
+    let resp = http.post(SIWC_TOKEN_URL).form(&form).send().await?;
+    if !resp.status().is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        let parsed = serde_json::from_str::<TokenErrorResponse>(&body).ok();
+        let code = parsed
+            .as_ref()
+            .and_then(|p| p.error.clone())
+            .unwrap_or_else(|| "refresh_error".to_string());
+        let message = parsed
+            .and_then(|p| p.error_description)
+            .unwrap_or(body);
+        return Err(SiwcError::RefreshFailed { code, message });
+    }
+
+    let tok: TokenResponse = resp.json().await?;
+    let now = Utc::now();
+    let mut updated = account.clone();
+    updated.access_token = tok.access_token;
+    if let Some(new_rt) = tok.refresh_token {
+        updated.refresh_token = Some(new_rt);
+    }
+    if let Some(new_id) = tok.id_token {
+        updated.id_token = new_id;
+    }
+    if let Some(scope_str) = tok.scope {
+        let scopes: Vec<String> = scope_str.split_whitespace().map(String::from).collect();
+        updated.plan_usage_enabled = scopes.iter().any(|s| s == SIWC_PLAN_SCOPE);
+        updated.scopes = scopes;
+    }
+    updated.expires_at = now + Duration::seconds(tok.expires_in.unwrap_or(3600));
+    updated.earliest_refresh_at = tok
+        .earliest_refresh_at
+        .and_then(|ts| DateTime::<Utc>::from_timestamp(ts, 0));
+    updated.health = if updated.plan_usage_enabled {
+        AccountHealth::Ready
+    } else {
+        AccountHealth::NoPlanScope
+    };
+    updated.last_error = None;
+    updated.updated_at = now;
+    Ok(updated)
+}
+
+/// Revokes the account's refresh token at OpenAI before clearing local credentials.
+pub async fn revoke_account(http: &Client, account: &AccountProfile) {
+    if let Some(rt) = &account.refresh_token {
+        let form = [
+            ("token", rt.as_str()),
+            ("token_type_hint", "refresh_token"),
+            ("client_id", account.client_id.as_str()),
+        ];
+        let _ = http.post(SIWC_REVOKE_URL).form(&form).send().await;
+    }
+}
+
+/// Fetches visible models (`visibility == "list"`) for a signed-in SIWC account.
+pub async fn fetch_models(http: &Client, access_token: &str) -> Result<Vec<ModelInfo>, SiwcError> {
+    let resp = http
+        .get(format!("{}/models", SIWC_RESOURCE))
+        .bearer_auth(access_token)
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        return Err(SiwcError::OAuth(format!(
+            "Failed to list models: HTTP {}",
+            resp.status()
+        )));
+    }
+    let parsed: ModelsApiResponse = resp.json().await?;
+    Ok(parsed
+        .models
+        .into_iter()
+        .filter(|m| m.visibility.as_deref() == Some("list"))
+        .map(|m| ModelInfo {
+            display_name: m.display_name.unwrap_or_else(|| m.slug.clone()),
+            slug: m.slug,
+        })
+        .collect())
+}
+
+/// Checks if a refresh error code is terminal (requires interactive re-sign-in).
+pub fn is_terminal_refresh_error(code: &str) -> bool {
+    matches!(
+        code,
+        "invalid_grant"
+            | "invalid_refresh_token"
+            | "token_expired"
+            | "refresh_token_expired"
+            | "refresh_token_invalidated"
+            | "refresh_token_reused"
+            | "invalid_client"
+    )
+}
+
+/// Per-account single-flight mutex map so concurrent proxy calls never race on rotating refresh tokens.
+#[derive(Default)]
+pub struct RefreshLocks {
+    locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+}
+
+impl RefreshLocks {
+    pub async fn lock_for(&self, account_id: &str) -> Arc<Mutex<()>> {
+        let mut map = self.locks.lock().await;
+        map.entry(account_id.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+}

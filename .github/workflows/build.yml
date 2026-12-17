@@ -1,0 +1,181 @@
+# Single unified workflow for CI, nightly, and stable releases.
+#
+# One build job (matrix over Windows/Linux/macOS) does all the work:
+#   pull_request          -> CI build only, nothing is published
+#   push to main          -> build + publish/update the rolling "nightly"
+#                            prerelease (replaced on every commit)
+#   push of a v* tag      -> build + publish a stable release for that tag
+#   workflow_dispatch     -> same as the push behaviour for the chosen ref
+#
+# A single follow-up "publish" job in the same run attaches all bundles to
+# one release. It only runs for non-PR events and runs once (not per-OS), so
+# there are no parallel release-creation races and no duplicated build steps.
+
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One run per ref. Superseded nightly/CI runs are cancelled; stable tag
+# releases are never cancelled mid-publish.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !(github.event_name == 'push' && github.ref_type == 'tag') }}
+
+jobs:
+  build:
+    name: Build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-22.04, macos-latest]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      # Tauri v2 Linux prerequisites (WebKitGTK 4.1 et al.).
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      # Identical build for CI, nightly and stable: `tauri build` produces
+      # every bundle for the runner's platform (msi/nsis, deb/AppImage/rpm,
+      # dmg/app). No release logic lives here any more.
+      - name: Build Tauri app
+        run: npm run tauri -- build
+
+      # Only hand bundles to the publish job when this run will publish;
+      # PR/CI runs just prove the build works.
+      - name: Upload bundles
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: bundles-${{ matrix.os }}
+          path: |
+            src-tauri/target/release/bundle/**/*.msi
+            src-tauri/target/release/bundle/**/*.exe
+            src-tauri/target/release/bundle/**/*.dmg
+            src-tauri/target/release/bundle/**/*.deb
+            src-tauri/target/release/bundle/**/*.AppImage
+            src-tauri/target/release/bundle/**/*.rpm
+            src-tauri/target/release/bundle/**/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish release
+    needs: build
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download all bundles
+        uses: actions/download-artifact@v4
+        with:
+          pattern: bundles-*
+          merge-multiple: true
+          path: artifacts
+
+      # The only place nightly-vs-stable diverges: derive the target tag,
+      # release name/body and prerelease flag from the ref that triggered us.
+      - name: Determine release
+        id: release
+        shell: bash
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          if [ "$REF_TYPE" = "tag" ]; then
+            # Stable release on tag push, e.g. v0.1.0
+            tag="$REF_NAME"
+            prerelease=false
+            name="SIWC Hub $REF_NAME"
+            body="SIWC Hub $REF_NAME
+
+          Stable release built from commit $SHA.
+
+          Downloads are available for Windows (.msi/.exe), Linux (.deb/.AppImage/.rpm) and macOS (.dmg)."
+          else
+            # Rolling nightly prerelease, refreshed on every commit to main.
+            tag="nightly"
+            prerelease=true
+            name="SIWC Hub Nightly ($(date -u +%Y-%m-%d) · ${SHA:0:7})"
+            body="Automated nightly prerelease of SIWC Hub, rebuilt on every commit to \`main\`.
+
+          This build is from commit $SHA and may be unstable — use a tagged stable release for day-to-day use.
+
+          Downloads are available for Windows (.msi/.exe), Linux (.deb/.AppImage/.rpm) and macOS (.dmg)."
+          fi
+
+          {
+            echo "tag=$tag"
+            echo "name=$name"
+            echo "prerelease=$prerelease"
+            echo "body<<SIWC_EOF"
+            echo "$body"
+            echo "SIWC_EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      # Flatten bundles from every OS into a single release/ folder,
+      # picking up only the distributable installer/bundle files.
+      - name: Collect release assets
+        run: |
+          mkdir -p release
+          find artifacts -type f \
+            \( -name '*.msi' -o -name '*.exe' -o -name '*.dmg' -o -name '*.deb' \
+               -o -name '*.AppImage' -o -name '*.rpm' -o -name '*.tar.gz' \) \
+            -exec cp -t release/ {} +
+          ls -la release
+          test "$(find release -type f | wc -l)" -gt 0
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.release.outputs.tag }}
+          name: ${{ steps.release.outputs.name }}
+          body: ${{ steps.release.outputs.body }}
+          draft: false
+          prerelease: ${{ steps.release.outputs.prerelease == 'true' }}
+          files: release/*
+          fail_on_no_files: true
