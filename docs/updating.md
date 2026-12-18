@@ -77,7 +77,8 @@ unsigned and publish nothing.
 2. Each OS build stages version-free installers beside their `.sig` files
    (`SIWC-Hub-Setup-x64.exe`, `SIWC-Hub-x86_64.AppImage`,
    `SIWC-Hub-aarch64.app.tar.gz`, plus the `.msi`/`.deb`/`.rpm`/pacman/
-   `.dmg` manual downloads). Version-free names keep the feed's URLs
+   `.dmg` manual downloads; nightly Windows builds NSIS only, since the
+   MSI bundler rejects prerelease versions). Version-free names keep the feed's URLs
    stable across releases.
 3. `publish` writes `latest.json` from the staged signatures with
    `scripts/updater-manifest.mjs` (it refuses a manifest missing any

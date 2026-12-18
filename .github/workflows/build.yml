@@ -191,6 +191,15 @@ jobs:
             config_args+=(--config '{"bundle":{"createUpdaterArtifacts":true}}')
           fi
 
+          # Windows nightlies build NSIS only: the MSI bundler rejects a
+          # prerelease version like 0.1.1-nightly.<stamp> ("pre-release
+          # identifier must be numeric-only"), and the updater installs
+          # from the NSIS setup exe anyway. Stable versions are plain
+          # X.Y.Z, so stable keeps every bundle.
+          if [ "$CHANNEL" = "nightly" ] && [ "$RUNNER_OS" = "Windows" ]; then
+            config_args+=(--bundles nsis)
+          fi
+
           # A bundle directory restored from the cache must not hold an
           # earlier build's installer for this one to be taken for.
           rm -rf src-tauri/target/release/bundle
@@ -215,8 +224,13 @@ jobs:
       - name: Stage release assets
         if: github.event_name != 'pull_request'
         shell: bash
+        env:
+          CHANNEL: ${{ needs.plan.outputs.channel }}
         run: |
-          set -euo pipefail
+          # No `set -u`: macOS ships bash 3.2, where expanding an empty
+          # array under -u is an unbound-variable error before `one` can
+          # report the real problem (a missing file).
+          set -eo pipefail
           shopt -s nullglob
           bundle=src-tauri/target/release/bundle
           rm -rf staged && mkdir staged
@@ -234,7 +248,10 @@ jobs:
               msi=( "$bundle"/msi/*.msi )
               cp "$(one installer "${exe[@]}")" staged/SIWC-Hub-Setup-x64.exe
               cp "$(one signature "${sig[@]}")" staged/SIWC-Hub-Setup-x64.exe.sig
-              cp "$(one msi "${msi[@]}")" staged/SIWC-Hub-x64.msi
+              # Nightly Windows builds NSIS only (see the build step).
+              if [ "$CHANNEL" != "nightly" ]; then
+                cp "$(one msi "${msi[@]}")" staged/SIWC-Hub-x64.msi
+              fi
               ;;
             Linux)
               img=( "$bundle"/appimage/*.AppImage );   sig=( "$bundle"/appimage/*.AppImage.sig )
@@ -247,7 +264,7 @@ jobs:
               cp "$(one pacman "${pkg[@]}")" staged/SIWC-Hub-x86_64.pkg.tar.gz
               ;;
             macOS)
-              dmg=( "$bundle"/macos/*.dmg )
+              dmg=( "$bundle"/dmg/*.dmg )
               arc=( "$bundle"/macos/*.app.tar.gz );   sig=( "$bundle"/macos/*.app.tar.gz.sig )
               cp "$(one dmg "${dmg[@]}")" staged/SIWC-Hub-aarch64.dmg
               cp "$(one app archive "${arc[@]}")" staged/SIWC-Hub-aarch64.app.tar.gz

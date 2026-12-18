@@ -23,6 +23,8 @@ use std::sync::Mutex;
 
 use serde::Serialize;
 use serde_json::Value;
+#[cfg(target_os = "linux")]
+use tauri::Manager;
 use tauri::{AppHandle, Emitter, Url};
 use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_updater::{Update, UpdaterExt};
