@@ -1,6 +1,6 @@
 [package]
 name = "siwc-hub"
-version = "0.2.0"
+version = "0.3.0"
 description = "Multi-account Sign in with ChatGPT OSS manager and local OpenAI-compatible proxy"
 authors = ["SIWC Hub Contributors"]
 edition = "2021"
