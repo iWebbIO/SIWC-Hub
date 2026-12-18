@@ -283,7 +283,6 @@ async fn generate(
                 .map(|m| m.slug.as_str())
                 .collect();
             body["model"] = json!(anthropic::model_name(&requested, &names));
-            anthropic::limit_breakpoints(&mut body);
         }
         let attempt = Attempt {
             state: state.clone(),

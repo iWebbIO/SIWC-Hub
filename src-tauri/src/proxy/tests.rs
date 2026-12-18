@@ -286,19 +286,40 @@ fn replay_assistant_text_as_an_easy_input_message_before_tool_calls() {
     assert_eq!(chat["input"][0]["content"], "I will check.");
 }
 
-#[test]
-fn cache_markers_respect_limits_and_model_support() {
-    let blocks =
-        vec![json!({"type":"text","text":"rules","cache_control":{"type":"ephemeral"}}); 5];
-    let req = json!({"system":blocks,"messages":[{"role":"user","content":"hi"}]});
-    for (model, expected) in [("gpt-6.3-astra", 3), ("gpt-5.4", 0)] {
-        let mut body = anthropic::translate(&req, model, None).unwrap();
-        anthropic::limit_breakpoints(&mut body);
-        assert_eq!(
-            body.to_string().matches("prompt_cache_breakpoint").count(),
-            expected
-        );
+#[tokio::test]
+async fn claude_ephemeral_markers_use_implicit_caching_on_sol() {
+    let f = fixture(Router::new().route("/responses", post(|Json(body):Json<Value>|async move {
+        if body.to_string().contains("prompt_cache_breakpoint") {
+            return (axum::http::StatusCode::BAD_REQUEST,json!({"error":{"code":"invalid_parameter",
+                "message":"prompt_cache_breakpoint is not supported on this model"}}).to_string());
+        }
+        assert_eq!(body["model"],"gpt-6.2-sol");
+        assert_eq!(body["input"][0]["content"][0]["text"],"rules");
+        assert_eq!(body["input"][1]["content"][0]["text"],"continue");
+        assert!(body["prompt_cache_key"].is_string());
+        (axum::http::StatusCode::OK,frames(&[json!({"type":"response.completed","response":{
+            "output":[{"type":"message","content":[{"type":"output_text","text":"OK"}]}],"usage":usage()
+        }})]))
+    }))).await;
+    for stream in [true, false] {
+        let response=reqwest::Client::new().post(format!("{}/v1/messages?beta=true",f.url))
+            .bearer_auth(&f.key).header("x-claude-code-session-id","sol-test")
+            .json(&json!({"model":"gpt-6.2-sol","stream":stream,"max_tokens":64,
+                "system":[{"type":"text","text":"rules","cache_control":{"type":"ephemeral","ttl":"1h"}}],
+                "messages":[{"role":"user","content":[{"type":"text","text":"continue","cache_control":{"type":"ephemeral"}}]}]
+            })).send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        assert!(response
+            .text()
+            .await
+            .unwrap()
+            .contains("\"cache_read_input_tokens\":4000"));
     }
+    let usage = f.state.snapshot().await.total_usage_5h;
+    assert_eq!(
+        (usage.requests, usage.errors, usage.cached_tokens),
+        (2, 0, 8000)
+    );
 }
 
 fn usage() -> Value {
@@ -373,10 +394,7 @@ fn anthropic_prefix_tool_history_and_private_metadata() {
     let translated = anthropic::translate(&body, "gpt-6.2-sol", Some("session")).unwrap();
     assert_eq!(translated["input"][0]["role"], "developer");
     assert_eq!(translated["input"][0]["content"][0]["text"], "rules");
-    assert_eq!(
-        translated["input"][0]["content"][0]["prompt_cache_breakpoint"]["mode"],
-        "explicit"
-    );
+    assert!(!translated.to_string().contains("prompt_cache_breakpoint"));
     assert_eq!(translated["input"][2]["arguments"], "{\"file\":\"a\"}");
     assert_eq!(translated["input"][3]["call_id"], "call_a");
     assert_eq!(translated["input"][3]["type"], "function_call_output");

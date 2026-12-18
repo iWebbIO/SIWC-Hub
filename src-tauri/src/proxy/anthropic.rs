@@ -93,11 +93,10 @@ fn append(input: &mut Vec<Value>, role: &str, content: &Value) -> Result<(), &'s
             Some("text") => {
                 let text = block["text"].as_str().ok_or("Missing text")?;
                 if !text.is_empty() {
-                    let mut part = json!({"type":"input_text","text":text});
-                    if role != "assistant" && block["cache_control"]["type"] == "ephemeral" {
-                        part["prompt_cache_breakpoint"] = json!({"mode":"explicit"});
-                    }
-                    parts.push(part);
+                    // Anthropic cache_control isn't a Responses breakpoint. SIWC can
+                    // reject explicit markers even on GPT-6 models. Keep the prefix
+                    // intact and let the upstream choose implicit cache boundaries.
+                    parts.push(json!({"type":"input_text","text":text}));
                 }
             }
             Some("image") if role == "user" => parts.push(image(block)?),
@@ -144,9 +143,7 @@ pub(super) fn translate(
         return Err("Expected messages with content");
     }
     let mut body = json!({"model":model,"input":input});
-    // Keep implicit caching in addition to explicit text boundaries. The
-    // providers' TTLs don't correspond, so retain the upstream default;
-    // never forward raw session headers or Claude's private user metadata.
+    // Never forward raw session headers or Claude's private user metadata.
     if let Some(key) = req["prompt_cache_key"].as_str() {
         body["prompt_cache_key"] = json!(key);
     } else if let Some(session) = session.filter(|s| !s.trim().is_empty()) {
@@ -184,32 +181,4 @@ pub(super) fn translate(
         body["text"] = json!({"format":{"type":"json_schema","name":"result","schema":schema}});
     }
     Ok(body)
-}
-
-/// Older models don't support explicit cache breakpoints. In implicit mode
-/// one of four writes is reserved for the last eligible message.
-pub(super) fn limit_breakpoints(body: &mut Value) {
-    let model = body["model"].as_str().unwrap_or_default();
-    let mut remaining = if model.starts_with("gpt-6") || model.starts_with("gpt-5.6") {
-        3
-    } else {
-        0
-    };
-    for item in body["input"].as_array_mut().into_iter().flatten() {
-        let Some(content) = item.get_mut("content").and_then(Value::as_array_mut) else {
-            continue;
-        };
-        for part in content {
-            if let Some(fields) = part
-                .as_object_mut()
-                .filter(|m| m.contains_key("prompt_cache_breakpoint"))
-            {
-                if remaining == 0 {
-                    fields.remove("prompt_cache_breakpoint");
-                } else {
-                    remaining -= 1;
-                }
-            }
-        }
-    }
 }

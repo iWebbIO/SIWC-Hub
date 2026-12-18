@@ -84,7 +84,7 @@ This is a Messages adapter for ChatGPT models. Claude Code executes client tools
 
 OpenAI reports reads and writes as subsets of input. SIWC Hub counts input plus output once. For example, 12,000 input tokens with 4,000 reads and 7,000 writes become 1,000 ordinary input, 4,000 cache reads and 7,000 cache creation tokens in Claude Code. Unknown counters are omitted; a reported zero is preserved. The Usage pane measures reuse over input with reported reads and flags partial coverage, including ambiguous zeroes in older journals.
 
-The proxy keeps developer instructions in the prompt prefix and translates eligible ephemeral text markers to explicit breakpoints alongside implicit caching on supported models. Claude Code session IDs are hashed into stable cache keys. **Cache affinity** optionally keeps keyed requests on the same ready account in round-robin mode. Pinned routing already prefers a single account. Cache hits depend on matching prefixes and upstream availability.
+The Messages adapter keeps developer instructions in the prompt prefix and uses OpenAI’s automatic caching. It does not convert Anthropic `cache_control` hints into explicit breakpoints, which some SIWC models reject. Claude Code session IDs are hashed into stable cache keys. **Cache affinity** optionally keeps keyed requests on the same ready account in round-robin mode. Pinned routing already prefers a single account. Cache hits depend on matching prefixes and upstream availability.
 
 ## Using the Local OpenAI-Compatible Endpoint
 
