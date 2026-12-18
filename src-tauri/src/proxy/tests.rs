@@ -196,6 +196,77 @@ async fn affinity_respects_cooldown_and_failover() {
 }
 
 #[tokio::test]
+async fn clearing_metrics_resets_memory_and_journal_then_counts_new_use() {
+    let f = fixture(Router::new()).await;
+    let event = UsageEvent {
+        timestamp: Utc::now(),
+        account_id: "a".into(),
+        model: "gpt-test".into(),
+        endpoint: "/v1/messages".into(),
+        input_tokens: 1000,
+        output_tokens: 10,
+        cached_tokens: 400,
+        cache_read_reported: Some(true),
+        cache_write_tokens: Some(100),
+        reasoning_tokens: 3,
+        total_tokens: 1010,
+        status_code: 200,
+        error_code: None,
+    };
+    f.state.record_usage(event.clone()).await;
+    assert_eq!(f.state.snapshot().await.total_usage_5h.total_tokens, 1010);
+    assert_eq!(
+        f.state
+            .snapshot()
+            .await
+            .accounts
+            .iter()
+            .find(|a| a.id == "a")
+            .unwrap()
+            .usage
+            .all_time
+            .requests,
+        1
+    );
+
+    f.state.clear_usage_metrics().await.unwrap();
+    let snapshot = f.state.snapshot().await;
+    assert_eq!(snapshot.total_usage_5h.total_tokens, 0);
+    assert_eq!(snapshot.total_usage_5h.requests, 0);
+    assert_eq!(snapshot.total_usage_7d.total_tokens, 0);
+    assert_eq!(snapshot.total_usage_7d.cached_tokens, 0);
+    let account = snapshot.accounts.iter().find(|a| a.id == "a").unwrap();
+    assert_eq!(account.usage.all_time.total_tokens, 0);
+    assert_eq!(account.usage.window_5h.requests, 0);
+    assert_eq!(account.usage.window_7d.requests, 0);
+    assert!(account.usage.by_model.is_empty());
+    assert_eq!(account.usage.last_request_at, None);
+    assert_eq!(f.state.accounts.read().await.len(), 2);
+    assert!(!f.state.config.read().await.proxy_api_key.is_empty());
+
+    let mut reloaded = f.state.store.load_usage().unwrap();
+    assert!(reloaded.summaries(Utc::now()).is_empty());
+
+    let mut next = event;
+    next.input_tokens = 25;
+    next.output_tokens = 5;
+    next.cached_tokens = 0;
+    next.cache_write_tokens = Some(0);
+    next.reasoning_tokens = 0;
+    next.total_tokens = 30;
+    f.state.record_usage(next).await;
+    let snapshot = f.state.snapshot().await;
+    assert_eq!(snapshot.total_usage_5h.total_tokens, 30);
+    assert_eq!(snapshot.total_usage_7d.requests, 1);
+    let mut reloaded = f.state.store.load_usage().unwrap();
+    assert_eq!(
+        reloaded.summaries(Utc::now())["a"].all_time.cached_tokens,
+        0
+    );
+    assert_eq!(reloaded.summaries(Utc::now())["a"].all_time.requests, 1);
+}
+
+#[tokio::test]
 async fn failed_response_preserves_usage_and_reports_temporary_outage() {
     let f = fixture(Router::new().route(
         "/responses",

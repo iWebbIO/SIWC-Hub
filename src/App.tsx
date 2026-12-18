@@ -8,6 +8,7 @@ import {
   LoaderCircle,
   Plus,
   Settings2,
+  Trash2,
   Unplug,
   UsersRound,
   X,
@@ -31,7 +32,7 @@ const pages = Object.keys(sections) as Section[];
 type Panel =
   | { kind: "login"; requestId: string; account?: PublicAccount }
   | { kind: "rename" | "remove"; account: PublicAccount }
-  | { kind: "rotate" | "connect" | "update" };
+  | { kind: "rotate" | "connect" | "update" | "clear" };
 
 export function App() {
   const [page, setPage] = useState<Section>("Accounts");
@@ -158,6 +159,11 @@ export function App() {
     </div>
   );
   const endpoint = data?.proxy_base_url.replace(/^https?:\/\//, "").replace(/\/v1$/, "");
+  const hasMetrics =
+    !!data &&
+    (data.total_usage_5h.requests > 0 ||
+      data.total_usage_7d.requests > 0 ||
+      data.accounts.some((a) => a.usage.all_time.requests > 0));
 
   const feedback = <div className="feedback">{error && <div role="alert">{error}</div>}</div>;
   return (
@@ -203,10 +209,20 @@ export function App() {
           <div className="tools">
             {page === "Accounts" && !!data?.accounts.length && add}
             {page === "Usage" && (
-              <button onClick={openUsage}>
-                ChatGPT limits
-                <ExternalLink size={14} />
-              </button>
+              <>
+                <button
+                  disabled={busy || !hasMetrics}
+                  onClick={() => setPanel({ kind: "clear" })}
+                  title={hasMetrics ? "Delete all local usage metrics" : "No local metrics to clear"}
+                >
+                  <Trash2 size={14} />
+                  Clear metrics
+                </button>
+                <button onClick={openUsage}>
+                  ChatGPT limits
+                  <ExternalLink size={14} />
+                </button>
+              </>
             )}
             {page === "Local API" && (
               <button disabled={!data} onClick={() => setPanel({ kind: "connect" })}>
@@ -308,16 +324,24 @@ export function App() {
           </form>
         </Dialog>
       )}
-      {(panel?.kind === "remove" || panel?.kind === "rotate") && (
+      {(panel?.kind === "remove" || panel?.kind === "rotate" || panel?.kind === "clear") && (
         <Dialog
-          title={panel.kind === "remove" ? "Sign out of this account?" : "Rotate API key?"}
+          title={
+            panel.kind === "remove"
+              ? "Sign out of this account?"
+              : panel.kind === "clear"
+                ? "Clear metrics?"
+                : "Rotate API key?"
+          }
           onClose={close}
           locked={busy}
         >
           <p>
             {panel.kind === "remove"
               ? `${panel.account.email} will be removed from this device and SIWC Hub will request token revocation.`
-              : "The current key will stop working. Update each connected client with the new key."}
+              : panel.kind === "clear"
+                ? "All locally tracked requests, tokens, cache counts, errors and per-account history will be deleted. Accounts, ChatGPT plan limits and API settings will not change."
+                : "The current key will stop working. Update each connected client with the new key."}
           </p>
           {feedback}
           <div className="actions">
@@ -331,11 +355,19 @@ export function App() {
                 const ok =
                   panel.kind === "remove"
                     ? await run("sign_out_account", { accountId: panel.account.id })
-                    : await run("regenerate_proxy_key");
+                    : panel.kind === "clear"
+                      ? await run("clear_usage_metrics")
+                      : await run("regenerate_proxy_key");
                 if (ok) close();
               }}
             >
-              {busy ? "Working…" : panel.kind === "remove" ? "Sign out" : "Rotate key"}
+              {busy
+                ? "Working…"
+                : panel.kind === "remove"
+                  ? "Sign out"
+                  : panel.kind === "clear"
+                    ? "Clear metrics"
+                    : "Rotate key"}
             </button>
           </div>
         </Dialog>

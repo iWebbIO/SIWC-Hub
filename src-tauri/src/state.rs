@@ -324,4 +324,13 @@ impl AppState {
         }
         ledger.record(event, Utc::now());
     }
+
+    pub async fn clear_usage_metrics(&self) -> Result<(), String> {
+        let mut ledger = self.usage.lock().await;
+        self.store
+            .clear_usage_journal()
+            .map_err(|e| e.to_string())?;
+        ledger.clear();
+        Ok(())
+    }
 }

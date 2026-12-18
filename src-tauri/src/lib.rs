@@ -214,6 +214,12 @@ async fn regenerate_proxy_key(
 }
 
 #[tauri::command]
+async fn clear_usage_metrics(state: State<'_, Arc<AppState>>) -> Result<DashboardSnapshot, String> {
+    state.clear_usage_metrics().await?;
+    Ok(state.snapshot().await)
+}
+
+#[tauri::command]
 async fn open_usage_settings(app: AppHandle) -> Result<(), String> {
     app.opener()
         .open_url(CHATGPT_USAGE_SETTINGS_URL, None::<&str>)
@@ -250,6 +256,7 @@ pub fn run() {
             refresh_account_models,
             update_routing,
             regenerate_proxy_key,
+            clear_usage_metrics,
             open_usage_settings,
             updates::update_check,
             updates::update_install,

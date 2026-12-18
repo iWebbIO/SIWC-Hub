@@ -8,7 +8,7 @@ A local-first **Tauri v2** desktop application for **Sign in with ChatGPT OSS (S
 
 - **Accounts** opens first. Choose **Add account**, then sign in in your browser. **Cancel sign-in** or **Esc** stops an add or reconnect attempt. Close the browser tab yourself if it stays open.
 - Expand an account to rename it locally, pin it, refresh models, reconnect, check plan limits or sign out. Clear the label to restore the profile name.
-- **Usage** shows local totals and each account's share for the last five hours or seven days.
+- **Usage** shows local totals and each account's share for the last five hours or seven days. **Clear metrics** deletes all local usage history so counting starts fresh; accounts and API settings are unchanged.
 - **Local API** has the URL, key, client examples, routing strategy and failover switch. Rotating the key requires updating your clients.
 - **Settings** has appearance, OAuth name and updates. The OAuth name is sent as `agent_name_hint` during new registrations. Reconnecting uses the previously issued client ID. Changing the hint does not rename an existing registration at OpenAI.
 

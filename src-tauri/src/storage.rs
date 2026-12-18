@@ -107,6 +107,20 @@ impl Store {
         Ok(())
     }
 
+    pub fn clear_usage_journal(&self) -> Result<(), StorageError> {
+        let path = self.usage_path();
+        {
+            let file = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&path)?;
+            set_file_permissions(&path);
+            file.sync_all()?;
+        }
+        Ok(())
+    }
+
     pub fn load_usage(&self) -> Result<UsageLedger, StorageError> {
         let mut ledger = UsageLedger::default();
         let path = self.usage_path();
@@ -139,6 +153,10 @@ pub struct UsageLedger {
 }
 
 impl UsageLedger {
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
     pub fn record(&mut self, ev: UsageEvent, now: DateTime<Utc>) {
         self.summaries(now);
         let read = ev.cache_read_reported.unwrap_or(ev.cached_tokens > 0)
