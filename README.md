@@ -72,6 +72,10 @@ r = client.responses.create(
 print(r.output_text)
 ```
 
+## Updates
+
+Desktop builds check for a newer signed release on launch and every two hours (toggleable in the Updates row at the bottom of the page) and install it on one click when asked. Nightly installs follow the rolling nightly prerelease; stable installs follow tagged releases. The mechanism, channels and signing keys are documented in [docs/updating.md](docs/updating.md).
+
 ## Security Notes
 
 - Credentials are saved atomically with `0600` owner-only permissions under `~/.config/siwc-hub/accounts.json`.

@@ -3,6 +3,7 @@ mod proxy;
 mod siwc;
 mod state;
 mod storage;
+mod updates;
 
 use crate::models::{DashboardSnapshot, RoutingStrategy, CHATGPT_USAGE_SETTINGS_URL};
 use crate::siwc::{complete_auth_flow, revoke_account, start_auth_flow, AuthFlowRequest};
@@ -183,6 +184,7 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(app_state)
         .setup(move |_app| {
             tauri::async_runtime::spawn(async move {
@@ -200,6 +202,9 @@ pub fn run() {
             update_routing,
             regenerate_proxy_key,
             open_usage_settings,
+            updates::update_check,
+            updates::update_install,
+            updates::update_open_page,
         ])
         .run(tauri::generate_context!())
         .expect("error while running SIWC Hub");

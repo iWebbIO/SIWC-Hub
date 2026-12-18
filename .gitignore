@@ -2,3 +2,7 @@ node_modules
 dist
 src-tauri/target
 .DS_Store
+src-tauri/gen
+# Updater signing keys never enter the repo (see docs/updating.md)
+*.key
+*.key.pub

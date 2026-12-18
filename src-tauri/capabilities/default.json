@@ -10,7 +10,8 @@
       "identifier": "opener:allow-open-url",
       "allow": [
         { "url": "https://auth.openai.com/*" },
-        { "url": "https://chatgpt.com/*" }
+        { "url": "https://chatgpt.com/*" },
+        { "url": "https://github.com/iWebbIO/SIWC-Hub/*" }
       ]
     }
   ]

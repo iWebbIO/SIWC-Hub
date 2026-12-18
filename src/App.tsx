@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { getVersion } from "@tauri-apps/api/app";
 import {
   AlertCircle,
   Check,
@@ -16,6 +17,8 @@ import {
 import type { DashboardSnapshot, RoutingStrategy } from "./types";
 import { AccountRow } from "./components/AccountRow";
 import { ConnectModal } from "./components/ConnectModal";
+import { UpdateBadgeButton, UpdateDialog, UpdatesRow } from "./components/UpdateUI";
+import { startUpdateChecks } from "./updates";
 
 function formatCompact(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
@@ -31,6 +34,8 @@ export function App() {
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [copiedKey, setCopiedKey] = useState(false);
   const [showConnect, setShowConnect] = useState(false);
+  const [showUpdate, setShowUpdate] = useState(false);
+  const [appVersion, setAppVersion] = useState<string | null>(null);
 
   const loadDashboard = useCallback(async () => {
     try {
@@ -46,6 +51,17 @@ export function App() {
     const timer = setInterval(loadDashboard, 5000);
     return () => clearInterval(timer);
   }, [loadDashboard]);
+
+  // Updates: one look shortly after launch, then every two hours (unless the
+  // user turned automatic checks off in the Updates row). Installing always
+  // waits for a click in the dialog.
+  useEffect(() => startUpdateChecks(), []);
+
+  useEffect(() => {
+    getVersion()
+      .then(setAppVersion)
+      .catch(() => setAppVersion(null));
+  }, []);
 
   const handleAddAccount = async () => {
     setError(null);
@@ -197,6 +213,12 @@ export function App() {
         </div>
 
         <div className="header-actions">
+          {/* Reserved slot: the badge appears here without shifting Connect
+              or the primary action. */}
+          <div className="update-slot">
+            <UpdateBadgeButton onOpen={() => setShowUpdate(true)} />
+          </div>
+
           <button
             className="btn-quiet"
             onClick={() => setShowConnect(true)}
@@ -419,6 +441,9 @@ export function App() {
         </section>
       )}
 
+      {/* Updates: running version, last look, manual check, auto-check switch */}
+      <UpdatesRow version={appVersion} onOpen={() => setShowUpdate(true)} />
+
       {/* Transparent OpenAI SIWC-OSS Quota Note */}
       <div className="banner banner-info">
         <div className="banner-left">
@@ -440,6 +465,8 @@ export function App() {
           Manage usage
         </button>
       </div>
+
+      {showUpdate && <UpdateDialog onClose={() => setShowUpdate(false)} />}
 
       {showConnect && data && (
         <ConnectModal
