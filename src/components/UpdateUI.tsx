@@ -100,30 +100,28 @@ export function UpdateDialog({ onClose }: { onClose: () => void }) {
         </div>
       )}
 
-      {canInstall && (
-        <div className="update-progress-wrap" hidden={!working} role="status" aria-live="polite">
-          <progress max={100} value={progress ?? undefined} />
-          <span className="update-progress-text tabular">
-            {progress == null
-              ? "Installing..."
-              : progress < 100
-                ? `Downloading... ${progress}%`
-                : "Installing..."}
-          </span>
-        </div>
-      )}
+      <div className="feedback">
+        {canInstall && working && (
+          <div className="update-progress-wrap" role="status" aria-live="polite">
+            <progress max={100} value={progress ?? undefined} />
+            <span className="update-progress-text tabular">
+              {progress == null
+                ? "Installing..."
+                : progress < 100
+                  ? `Downloading... ${progress}%`
+                  : "Installing..."}
+            </span>
+          </div>
+        )}
 
-      {error && (
-        <p className="update-error" role="alert">
-          {error}
-        </p>
-      )}
+        {error && <div role="alert">{error}</div>}
+      </div>
 
       <div className="actions">
         <button type="button" className="btn-quiet" onClick={onClose} disabled={working}>
           {copy.secondary}
         </button>
-        <button type="button" className="primary" onClick={confirm} disabled={working}>
+        <button type="button" className="primary install" onClick={confirm} disabled={working}>
           {working ? (
             <>
               <Loader2 size={15} strokeWidth={2} className="spin" />

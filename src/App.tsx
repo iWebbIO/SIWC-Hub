@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getVersion } from "@tauri-apps/api/app";
 import {
@@ -69,9 +69,16 @@ export function App() {
     };
   }, [refresh]);
 
-  useEffect(() => {
-    document.documentElement.dataset.theme = theme;
+  useLayoutEffect(() => {
+    const system = window.matchMedia("(prefers-color-scheme: dark)");
+    const apply = () => {
+      document.documentElement.dataset.theme =
+        theme === "system" ? (system.matches ? "dark" : "light") : theme;
+    };
+    apply();
     localStorage.setItem("theme", theme);
+    system.addEventListener("change", apply);
+    return () => system.removeEventListener("change", apply);
   }, [theme]);
 
   useEffect(() => {
@@ -152,6 +159,7 @@ export function App() {
   );
   const endpoint = data?.proxy_base_url.replace(/^https?:\/\//, "").replace(/\/v1$/, "");
 
+  const feedback = <div className="feedback">{error && <div role="alert">{error}</div>}</div>;
   return (
     <div className="shell">
       <aside>
@@ -263,7 +271,7 @@ export function App() {
                 : `Sign in with ChatGPT to authorize ${data?.oauth_name}.`}
             </p>
           </div>
-          {alert}
+          {feedback}
           <button className="cancel-login" onClick={cancel} disabled={cancelling}>
             {cancelling ? "Cancelling…" : "Cancel sign-in"}
           </button>
@@ -288,7 +296,7 @@ export function App() {
               />
             </label>
             <p>Only shown on this device. Clear the label to use the original name.</p>
-            {alert}
+            {feedback}
             <div className="actions">
               <button type="button" disabled={busy} onClick={close}>
                 Cancel
@@ -311,7 +319,7 @@ export function App() {
               ? `${panel.account.email} will be removed from this device and SIWC Hub will request token revocation.`
               : "The current key will stop working. Update each connected client with the new key."}
           </p>
-          {alert}
+          {feedback}
           <div className="actions">
             <button disabled={busy} onClick={close}>
               Cancel

@@ -89,7 +89,7 @@ unsigned and publish nothing.
 
 ## Cutting a stable release
 
-For custom in-app release notes add `docs/releases/vX.Y.Z.md` before tagging.
+For custom in-app release notes add `release-notes/vX.Y.Z.md` before tagging.
 Bump `version` in `package.json`, `src-tauri/Cargo.toml`, their lockfiles and
 `src-tauri/tauri.conf.json` together, push `main`, then tag and push
 `vX.Y.Z`. The workflow refuses a tag that does not match

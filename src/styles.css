@@ -1,20 +1,25 @@
 :root {
-  color-scheme: light dark;
-  --bg: light-dark(#fff, #191b1e);
-  --rail: light-dark(#f4f5f6, #131518);
-  --surface: light-dark(#fff, #202327);
-  --inset: light-dark(#f6f7f8, #15171a);
-  --line: light-dark(#e4e6e8, #303337);
-  --stroke: light-dark(#d4d8dc, #41454b);
-  --fg: light-dark(#1b2126, #f2f4f6);
-  --secondary: light-dark(#525d66, #bec4ca);
-  --muted: light-dark(#626d76, #99a2ad);
-  --hover: light-dark(#1625340c, #ffffff0e);
-  --selected: light-dark(#dceee8, #203b34);
-  --accent: light-dark(#067254, #60dfb6);
-  --ink: light-dark(white, #0a2a21);
-  --danger: light-dark(#b12731, #ff9496);
-  --warning: light-dark(#8e5408, #f4be78);
+  color-scheme: light;
+  --bg: #fff;
+  --rail: #f4f5f6;
+  --surface: #fff;
+  --inset: #f6f7f8;
+  --line: #e4e6e8;
+  --stroke: #d4d8dc;
+  --fg: #1b2126;
+  --secondary: #525d66;
+  --muted: #626d76;
+  --hover: #1625340c;
+  --selected: #dceee8;
+  --accent: #067254;
+  --ink: white;
+  --danger: #b12731;
+  --warning: #8e5408;
+  --live: #109569;
+  --blue: #3a5484;
+  --blue-bg: #e4ebff;
+  --purple: #714598;
+  --purple-bg: #f2e9fe;
   --pad: clamp(18px, 3vw, 40px);
   font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
   color: var(--fg);
@@ -22,8 +27,29 @@
   font-variant-numeric: tabular-nums;
   accent-color: var(--accent);
 }
-:root[data-theme=light] { color-scheme: light; }
-:root[data-theme=dark] { color-scheme: dark; }
+:root[data-theme=dark] {
+  color-scheme: dark;
+  --bg: #191b1e;
+  --rail: #131518;
+  --surface: #202327;
+  --inset: #15171a;
+  --line: #303337;
+  --stroke: #41454b;
+  --fg: #f2f4f6;
+  --secondary: #bec4ca;
+  --muted: #99a2ad;
+  --hover: #ffffff0e;
+  --selected: #203b34;
+  --accent: #60dfb6;
+  --ink: #0a2a21;
+  --danger: #ff9496;
+  --warning: #f4be78;
+  --live: #53d4a7;
+  --blue: #b7cbff;
+  --blue-bg: #2f3851;
+  --purple: #d9b8fa;
+  --purple-bg: #41354e;
+}
 * { box-sizing: border-box; }
 body, h1, h2, h3, p, dl, dd, pre { margin: 0; }
 body { overflow: hidden; user-select: none; }
@@ -99,7 +125,7 @@ nav button[aria-current], nav button[aria-current]:hover:enabled { background: v
 .status::before { content: ""; height: 1px; background: var(--line); position: absolute; top: -6px; left: 6px; right: 6px; }
 .status small { font: 11px Consolas, monospace; margin-top: 3px; }
 .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
-.live { background: light-dark(#109569, #53d4a7); }
+.live { background: var(--live); }
 .status .live { box-shadow: 0 0 0 4px var(--selected); }
 .warn { background: var(--warning); }
 main { min-height: 0; position: relative; display: flex; flex-direction: column; }
@@ -142,8 +168,8 @@ button.account-grid { background: transparent; border: none; border-radius: 0; }
 .identity svg { color: var(--accent); }
 .identity small { font-weight: 400; }
 .avatar { display: grid; place-items: center; flex: none; border-radius: 50%; width: 34px; height: 34px; background: var(--selected); color: var(--accent); font-size: 12px; font-weight: 600; }
-.account:nth-child(3n) .avatar { background: light-dark(#e4ebff, #2f3851); color: light-dark(#3a5484, #b7cbff); }
-.account:nth-child(3n+1) .avatar { background: light-dark(#f2e9fe, #41354e); color: light-dark(#714598, #d9b8fa); }
+.account:nth-child(3n) .avatar { background: var(--blue-bg); color: var(--blue); }
+.account:nth-child(3n+1) .avatar { background: var(--purple-bg); color: var(--purple); }
 .health { font-size: 12px; gap: 7px; color: var(--secondary); }
 .chevron { color: var(--muted); transition: transform .2s; }
 [aria-expanded=true] .chevron { transform: rotate(180deg); }
@@ -156,7 +182,7 @@ button.account-grid { background: transparent; border: none; border-radius: 0; }
 .row-actions { display: flex; flex-wrap: wrap; gap: 4px; margin: 11px -7px 0; }
 .row-actions button { padding: 4px 7px; min-height: 28px; font-size: 12px; }
 .row-actions svg { width: 14px; height: 14px; }
-.row-actions .danger, .update-error { color: var(--danger); }
+.row-actions .danger { color: var(--danger); }
 
 /* Preferences, API and usage */
 .section { font-size: 13px; letter-spacing: 0; margin: 26px 0 10px; }
@@ -207,10 +233,15 @@ dialog::backdrop { background: #080c115c; }
 .modal-head h2 { font-size: 15px; overflow-wrap: anywhere; }
 .modal-body { padding: 15px 20px 20px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; }
 .modal-body p { font-size: 13px; color: var(--secondary); }
+.feedback { height: 36px; overflow: auto; font-size: 12px; color: var(--danger); overflow-wrap: anywhere; user-select: text; }
+.feedback > [role=alert] { animation: reveal .18s ease-out; }
 .modal-body form { display: grid; gap: 12px; }
 .modal-body input { display: block; width: 100%; margin-top: 6px; font-weight: 400; }
 .actions { justify-content: flex-end; margin-top: 5px; }
 .actions button { min-width: 74px; }
+.actions .destructive { width: 100px; }
+.actions .primary:last-child:not(:only-child) { min-width: 88px; }
+.actions .install { width: 170px; }
 .login { padding: 4px 0 8px; gap: 6px; }
 .login svg { margin-bottom: 8px; color: var(--accent); }
 .cancel-login { justify-self: center; min-width: 130px; }
@@ -218,8 +249,7 @@ pre, .update-notes { background: var(--inset); border-radius: 8px; padding: 13px
 pre { height: min(300px, 46vh); }
 .snippet-controls > button { width: 123px; }
 .update-notes { max-height: 26vh; font-size: 12px; }
-.update-progress-wrap { display: flex; align-items: center; gap: 10px; font-size: 12px; }
-.update-progress-wrap[hidden] { visibility: hidden; }
+.update-progress-wrap { display: flex; align-items: center; gap: 10px; font-size: 12px; color: var(--secondary); }
 progress { flex: 1; height: 6px; }
 .spin { animation: spin 1s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }

@@ -505,7 +505,14 @@ pub async fn revoke_account(http: &Client, account: &AccountProfile) {
             ("token_type_hint", "refresh_token"),
             ("client_id", account.client_id.as_str()),
         ];
-        let _ = http.post(SIWC_REVOKE_URL).form(&form).send().await;
+        // Local removal is complete. Bound the best-effort request instead
+        // of inheriting the much longer inference timeout.
+        let _ = http
+            .post(SIWC_REVOKE_URL)
+            .timeout(std::time::Duration::from_secs(3))
+            .form(&form)
+            .send()
+            .await;
     }
 }
 
@@ -566,6 +573,32 @@ impl RefreshLocks {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn unresponsive_revocation_does_not_lock_sign_out() {
+        // A proxy that accepts TCP but never completes the tunnel simulates
+        // a stalled network without making a request to the real provider.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = format!("http://{}", listener.local_addr().unwrap());
+        let http = Client::builder()
+            .proxy(reqwest::Proxy::all(proxy).unwrap())
+            .build()
+            .unwrap();
+        let account: AccountProfile = serde_json::from_value(serde_json::json!({
+            "id":"test", "client_id":"test", "issuer":"test", "subject":"test", "email":"test",
+            "id_token":"", "access_token":"", "refresh_token":"dummy", "token_type":"Bearer",
+            "expires_at":Utc::now(), "scopes":[], "plan_usage_enabled":false, "health":"ready",
+            "models":[], "created_at":Utc::now(), "updated_at":Utc::now()
+        }))
+        .unwrap();
+        let limit = std::time::Duration::from_secs(4);
+        let (attempted, finished) = tokio::join!(
+            tokio::time::timeout(limit, listener.accept()),
+            tokio::time::timeout(limit, revoke_account(&http, &account))
+        );
+        assert!(attempted.unwrap().is_ok());
+        assert!(finished.is_ok(), "sign-out waited on stalled provider");
+    }
 
     #[tokio::test]
     async fn abandoning_login_releases_callback_port() {
