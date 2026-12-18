@@ -83,6 +83,7 @@ export type AboutUpdateStatus =
   | "error"
   | "unavailable"
   | "available"
+  | "idle"
   | "current";
 
 export function aboutUpdateStatus(s: UpdateState): AboutUpdateStatus {
@@ -91,7 +92,7 @@ export function aboutUpdateStatus(s: UpdateState): AboutUpdateStatus {
   if (s.error) return "error";
   if (s.enabled === false) return "unavailable";
   if (s.available) return "available";
-  return s.checkedAt ? "current" : "checking";
+  return s.checkedAt ? "current" : "idle";
 }
 
 function readAuto(storage: Storage): boolean {

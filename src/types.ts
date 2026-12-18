@@ -33,6 +33,7 @@ export interface AccountUsageSummary {
 }
 
 export interface PublicAccount {
+  label: string | null;
   id: string;
   client_id: string;
   email: string;
@@ -51,6 +52,7 @@ export interface PublicAccount {
 }
 
 export interface DashboardSnapshot {
+  oauth_name: string;
   proxy_base_url: string;
   proxy_api_key: string;
   proxy_running: boolean;
@@ -63,3 +65,9 @@ export interface DashboardSnapshot {
   total_usage_7d: WindowUsage;
   usage_settings_url: string;
 }
+
+export type RunCommand = (command: string, args?: Record<string, unknown>) => Promise<boolean>;
+export const accountName = (account: PublicAccount) =>
+  account.label || account.name || account.email.split("@")[0];
+export const compact = (n: number) =>
+  n.toLocaleString(undefined, { notation: "compact", maximumFractionDigits: 1 });

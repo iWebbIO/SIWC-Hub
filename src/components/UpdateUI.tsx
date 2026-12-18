@@ -1,13 +1,7 @@
 import { useState, useSyncExternalStore } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import {
-  CircleArrowUp,
-  CircleCheck,
-  LoaderCircle,
-  Loader2,
-  RotateCw,
-  X,
-} from "lucide-react";
+import { CircleArrowUp, CircleCheck, LoaderCircle, Loader2, RotateCw } from "lucide-react";
+import { Dialog } from "./Dialog";
 import {
   aboutUpdateStatus,
   autoCheck,
@@ -20,9 +14,7 @@ import {
   updateState,
 } from "../updates";
 
-// The header's update slot. It is always rendered (App.tsx reserves its
-// width), so an appearing badge never moves the primary action: the slot
-// holds an invisible placeholder of the same size until there is an update.
+// Reserve the sidebar slot so a delayed offer never moves navigation.
 export function UpdateBadgeButton({ onOpen }: { onOpen: () => void }) {
   const s = useSyncExternalStore(subscribeUpdates, updateState);
   const badge = updateBadge({
@@ -86,110 +78,70 @@ export function UpdateDialog({ onClose }: { onClose: () => void }) {
   };
 
   return (
-    <div
-      className="modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-label={copy.title}
-      onClick={(e) => {
-        if (e.target === e.currentTarget && !working) onClose();
-      }}
-    >
-      <div className="modal">
-        <div className="modal-head">
-          <h2 className="modal-title">{copy.title}</h2>
-          <button
-            className="btn-icon"
-            onClick={onClose}
-            disabled={working}
-            aria-label="Close dialog"
-          >
-            <X size={16} strokeWidth={1.75} />
-          </button>
+    <Dialog title={copy.title} onClose={onClose} locked={working}>
+      {available.date && (
+        <p className="update-date">
+          Released{" "}
+          {new Date(available.date).toLocaleDateString(undefined, {
+            year: "numeric",
+            month: "short",
+            day: "numeric",
+          })}
+        </p>
+      )}
+      {copy.body.map((line) => (
+        <p key={line} className="update-body">
+          {line}
+        </p>
+      ))}
+      {available.notes && (
+        <div className="update-notes" aria-label="Release notes">
+          {available.notes}
         </div>
+      )}
 
-        <div className="modal-body">
-          {available.date && (
-            <p className="update-date">
-              Released{" "}
-              {new Date(available.date).toLocaleDateString(undefined, {
-                year: "numeric",
-                month: "short",
-                day: "numeric",
-              })}
-            </p>
-          )}
-          {copy.body.map((line) => (
-            <p key={line} className="update-body">
-              {line}
-            </p>
-          ))}
-          {available.notes && (
-            <div className="update-notes" aria-label="Release notes">
-              {available.notes}
-            </div>
-          )}
-
-          {working && canInstall && (
-            <div className="update-progress-wrap" role="status" aria-live="polite">
-              <div className="update-progress-track">
-                <div
-                  className={`update-progress-bar${progress == null ? " update-progress-bar-indeterminate" : ""}`}
-                  style={progress == null ? undefined : { width: `${progress}%` }}
-                />
-              </div>
-              <span className="update-progress-text tabular">
-                {progress == null
-                  ? "Installing..."
-                  : progress < 100
-                    ? `Downloading... ${progress}%`
-                    : "Installing..."}
-              </span>
-            </div>
-          )}
-
-          {error && (
-            <p className="update-error" role="alert">
-              {error}
-            </p>
-          )}
-
-          <div className="update-actions">
-            <button type="button" className="btn-quiet" onClick={onClose} disabled={working}>
-              {copy.secondary}
-            </button>
-            <button
-              type="button"
-              className="btn-primary"
-              onClick={confirm}
-              disabled={working}
-            >
-              {working ? (
-                <>
-                  <Loader2 size={15} strokeWidth={2} className="spin" />
-                  {canInstall ? "Installing..." : "Opening..."}
-                </>
-              ) : (
-                copy.primary
-              )}
-            </button>
-          </div>
+      {canInstall && (
+        <div className="update-progress-wrap" hidden={!working} role="status" aria-live="polite">
+          <progress max={100} value={progress ?? undefined} />
+          <span className="update-progress-text tabular">
+            {progress == null
+              ? "Installing..."
+              : progress < 100
+                ? `Downloading... ${progress}%`
+                : "Installing..."}
+          </span>
         </div>
+      )}
+
+      {error && (
+        <p className="update-error" role="alert">
+          {error}
+        </p>
+      )}
+
+      <div className="actions">
+        <button type="button" className="btn-quiet" onClick={onClose} disabled={working}>
+          {copy.secondary}
+        </button>
+        <button type="button" className="primary" onClick={confirm} disabled={working}>
+          {working ? (
+            <>
+              <Loader2 size={15} strokeWidth={2} className="spin" />
+              {canInstall ? "Installing..." : "Opening..."}
+            </>
+          ) : (
+            copy.primary
+          )}
+        </button>
       </div>
-    </div>
+    </Dialog>
   );
 }
 
-// Settings-style row at the foot of the main page: the running version, what
+// Settings row: the running version, what
 // the last look found, a manual check, and the automatic-check switch.
 // Installing always waits for the user's click in the dialog.
-export function UpdatesRow({
-  version,
-  onOpen,
-}: {
-  version: string | null;
-  onOpen: () => void;
-}) {
+export function UpdatesRow({ version, onOpen }: { version: string | null; onOpen: () => void }) {
   const s = useSyncExternalStore(subscribeUpdates, updateState);
   const [auto, setAuto] = useState(autoCheck);
   const status = aboutUpdateStatus(s);
@@ -207,11 +159,11 @@ export function UpdatesRow({
               : s.checkedAt
                 ? "This is the newest version."
                 : auto
-                  ? "Looks on launch and every 2 hours while the app runs."
+                  ? "Checks on launch and every 2 hours."
                   : "Not checked yet. Press Check now.";
 
   return (
-    <section className="card updates-row" aria-label="App updates">
+    <section className="group updates-row" aria-label="App updates">
       <div className="updates-text">
         <div className="updates-name">
           Updates
@@ -245,7 +197,7 @@ export function UpdatesRow({
             Open release page
           </button>
         ) : s.available ? (
-          <button type="button" className="btn-primary updates-install-btn" onClick={onOpen} disabled={s.installing}>
+          <button type="button" className="primary" onClick={onOpen} disabled={s.installing}>
             <CircleArrowUp size={15} strokeWidth={1.75} />
             Install update
           </button>
@@ -277,9 +229,7 @@ export function UpdatesRow({
             }}
           >
             <span>Auto-check</span>
-            <span className={`switch ${auto ? "on" : ""}`}>
-              <span className="switch-knob" />
-            </span>
+            <span className="switch" />
           </button>
         )}
       </div>

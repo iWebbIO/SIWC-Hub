@@ -1,5 +1,6 @@
 import { useState } from "react";
-import { Check, Copy, X } from "lucide-react";
+import { Check, Copy } from "lucide-react";
+import { Dialog } from "./Dialog";
 
 interface ConnectModalProps {
   baseUrl: string;
@@ -10,14 +11,9 @@ interface ConnectModalProps {
 
 type Tab = "python" | "typescript" | "curl" | "env";
 
-export function ConnectModal({
-  baseUrl,
-  apiKey,
-  defaultModel,
-  onClose,
-}: ConnectModalProps) {
+export function ConnectModal({ baseUrl, apiKey, defaultModel, onClose }: ConnectModalProps) {
   const [tab, setTab] = useState<Tab>("python");
-  const [copied, setCopied] = useState(false);
+  const [status, setStatus] = useState("");
 
   const snippets: Record<Tab, string> = {
     python: `from openai import OpenAI
@@ -61,64 +57,41 @@ export OPENAI_API_KEY="${apiKey}"`,
   };
 
   const handleCopy = async () => {
-    await navigator.clipboard.writeText(snippets[tab]);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1600);
+    try {
+      await navigator.clipboard.writeText(snippets[tab]);
+      setStatus("Copied");
+    } catch {
+      setStatus("Copy failed");
+    }
+    setTimeout(() => setStatus(""), 1600);
   };
 
   return (
-    <div
-      className="modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-label="Connect local OpenAI-compatible clients"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-    >
-      <div className="modal">
-        <div className="modal-head">
-          <h2 className="modal-title">Connect Local API Clients</h2>
-          <button
-            className="btn-icon"
-            onClick={onClose}
-            aria-label="Close dialog"
-          >
-            <X size={16} strokeWidth={1.75} />
-          </button>
-        </div>
-
-        <div className="modal-body">
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
-            <div className="segmented" role="tablist">
-              {(["python", "typescript", "curl", "env"] as Tab[]).map((t) => (
-                <button
-                  key={t}
-                  role="tab"
-                  aria-selected={tab === t}
-                  className={`seg-btn ${tab === t ? "active" : ""}`}
-                  onClick={() => setTab(t)}
-                >
-                  {t === "env" ? "Env Vars" : t === "curl" ? "cURL" : t[0].toUpperCase() + t.slice(1)}
-                </button>
-              ))}
-            </div>
-
-            <button className="btn-quiet" onClick={handleCopy}>
-              {copied ? <Check size={14} strokeWidth={1.75} /> : <Copy size={14} strokeWidth={1.75} />}
-              {copied ? "Copied" : "Copy snippet"}
+    <Dialog title="Connect a client" onClose={onClose} wide>
+      <div className="snippet-controls">
+        <div className="segmented" role="group" aria-label="Code example">
+          {(["python", "typescript", "curl", "env"] as Tab[]).map((t) => (
+            <button
+              key={t}
+              aria-pressed={tab === t}
+              onClick={() => {
+                setTab(t);
+                setStatus("");
+              }}
+            >
+              {t === "env" ? "Env Vars" : t === "curl" ? "cURL" : t[0].toUpperCase() + t.slice(1)}
             </button>
-          </div>
-
-          <pre className="code-block mono">{snippets[tab]}</pre>
-
-          <p style={{ margin: 0, fontSize: 12, color: "var(--text-secondary)" }}>
-            SIWC Hub translates <code className="mono">/v1/chat/completions</code> and{" "}
-            <code className="mono">/v1/responses</code> into OpenAI&rsquo;s SIWC-OSS contract
-            (<code className="mono">store: false</code>, <code className="mono">stream: true</code>) and routes across your connected accounts automatically.
-          </p>
+          ))}
         </div>
+
+        <button onClick={handleCopy}>
+          {status === "Copied" ? <Check size={14} /> : <Copy size={14} />}
+          {status || "Copy snippet"}
+        </button>
       </div>
-    </div>
+
+      <pre>{snippets[tab].replace(apiKey, "••••••••••••")}</pre>
+      <p>Copy snippet includes your local API key.</p>
+    </Dialog>
   );
 }
