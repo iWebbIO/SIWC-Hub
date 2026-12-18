@@ -9,13 +9,23 @@ interface ConnectModalProps {
   onClose: () => void;
 }
 
-type Tab = "python" | "typescript" | "curl" | "env";
+const tabs = { python: "Python", typescript: "TypeScript", curl: "cURL", env: "Env Vars", claude: "Claude Code" };
+type Tab = keyof typeof tabs;
 
 export function ConnectModal({ baseUrl, apiKey, defaultModel, onClose }: ConnectModalProps) {
   const [tab, setTab] = useState<Tab>("python");
   const [status, setStatus] = useState("");
 
   const snippets: Record<Tab, string> = {
+    claude: JSON.stringify({
+      env: {
+        ANTHROPIC_BASE_URL: baseUrl.replace(/\/v1\/?$/, ""),
+        ANTHROPIC_AUTH_TOKEN: apiKey,
+        ANTHROPIC_MODEL: defaultModel,
+        CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: "1",
+        ENABLE_TOOL_SEARCH: "false",
+      },
+    }, null, 2),
     python: `from openai import OpenAI
 
 client = OpenAI(
@@ -70,7 +80,7 @@ export OPENAI_API_KEY="${apiKey}"`,
     <Dialog title="Connect a client" onClose={onClose} wide>
       <div className="snippet-controls">
         <div className="segmented" role="group" aria-label="Code example">
-          {(["python", "typescript", "curl", "env"] as Tab[]).map((t) => (
+          {(Object.keys(tabs) as Tab[]).map((t) => (
             <button
               key={t}
               aria-pressed={tab === t}
@@ -79,7 +89,7 @@ export OPENAI_API_KEY="${apiKey}"`,
                 setStatus("");
               }}
             >
-              {t === "env" ? "Env Vars" : t === "curl" ? "cURL" : t[0].toUpperCase() + t.slice(1)}
+              {tabs[t]}
             </button>
           ))}
         </div>
@@ -91,7 +101,10 @@ export OPENAI_API_KEY="${apiKey}"`,
       </div>
 
       <pre>{snippets[tab].replace(apiKey, "••••••••••••")}</pre>
-      <p>Copy snippet includes your local API key.</p>
+      <p className="snippet-note">
+        {tab === "claude" && "Merge into ~/.claude/settings.json and restart Claude Code. "}
+        Copy snippet includes your local API key.
+      </p>
     </Dialog>
   );
 }

@@ -1,14 +1,14 @@
 use crate::models::{
-    AccountHealth, AccountProfile, AccountUsageSummary, AppConfig, DashboardSnapshot,
-    PublicAccount, RoutingStrategy, UsageEvent, WindowUsage, CHATGPT_USAGE_SETTINGS_URL,
+    AccountHealth, AccountProfile, AppConfig, DashboardSnapshot, PublicAccount, RoutingStrategy,
+    UsageEvent, WindowUsage, CHATGPT_USAGE_SETTINGS_URL,
 };
 use crate::siwc::{
     fetch_models, is_terminal_refresh_error, refresh_account_tokens, RefreshLocks, SiwcError,
 };
-use crate::storage::Store;
+use crate::storage::{Store, UsageLedger};
 use chrono::{Duration, Utc};
 use reqwest::Client;
-use std::collections::HashMap;
+use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -18,7 +18,7 @@ pub struct AppState {
     pub http: Client,
     pub config: RwLock<AppConfig>,
     pub accounts: RwLock<Vec<AccountProfile>>,
-    pub usage: RwLock<HashMap<String, AccountUsageSummary>>,
+    usage: tokio::sync::Mutex<UsageLedger>,
     pub refresh_locks: RefreshLocks,
     pub sign_ins: crate::siwc::SignIns,
     pub rr_cursor: AtomicUsize,
@@ -27,10 +27,13 @@ pub struct AppState {
 
 impl AppState {
     pub fn init() -> Result<Arc<Self>, Box<dyn std::error::Error>> {
-        let store = Store::open_default()?;
+        Self::from_store(Store::open_default()?)
+    }
+
+    pub(crate) fn from_store(store: Store) -> Result<Arc<Self>, Box<dyn std::error::Error>> {
         let config = store.load_or_init_config()?;
         let accounts = store.load_accounts()?;
-        let usage = store.load_usage_summaries()?;
+        let usage = store.load_usage()?;
         let http = Client::builder()
             .timeout(std::time::Duration::from_secs(180))
             .build()?;
@@ -40,7 +43,7 @@ impl AppState {
             http,
             config: RwLock::new(config),
             accounts: RwLock::new(accounts),
-            usage: RwLock::new(usage),
+            usage: tokio::sync::Mutex::new(usage),
             refresh_locks: RefreshLocks::default(),
             sign_ins: crate::siwc::SignIns::default(),
             rr_cursor: AtomicUsize::new(0),
@@ -51,7 +54,8 @@ impl AppState {
     pub async fn snapshot(&self) -> DashboardSnapshot {
         let cfg = self.config.read().await.clone();
         let accounts = self.accounts.read().await.clone();
-        let usage_map = self.usage.read().await.clone();
+        let mut ledger = self.usage.lock().await;
+        let usage_map = ledger.summaries(Utc::now());
 
         let mut total_5h = WindowUsage::default();
         let mut total_7d = WindowUsage::default();
@@ -60,8 +64,8 @@ impl AppState {
             .into_iter()
             .map(|acc| {
                 let u = usage_map.get(&acc.id).cloned().unwrap_or_default();
-                add_window(&mut total_5h, &u.window_5h);
-                add_window(&mut total_7d, &u.window_7d);
+                total_5h.merge(&u.window_5h, u64::saturating_add);
+                total_7d.merge(&u.window_7d, u64::saturating_add);
                 let is_active = cfg.active_account_id.as_deref() == Some(acc.id.as_str());
                 PublicAccount {
                     label: cfg.account_labels.get(&acc.id).cloned(),
@@ -85,6 +89,7 @@ impl AppState {
             .collect();
 
         DashboardSnapshot {
+            cache_affinity: cfg.cache_affinity,
             oauth_name: cfg.oauth_name,
             proxy_base_url: format!("http://127.0.0.1:{}/v1", cfg.proxy_port),
             proxy_api_key: cfg.proxy_api_key,
@@ -127,10 +132,9 @@ impl AppState {
     }
 
     /// Returns an ordered list of candidate account IDs for routing a request.
-    pub async fn select_candidate_accounts(&self) -> Vec<String> {
+    pub async fn select_candidate_accounts(&self, key: Option<&str>) -> Vec<String> {
         let cfg = self.config.read().await.clone();
         let accounts = self.accounts.read().await.clone();
-        let usage = self.usage.read().await.clone();
         let now = Utc::now();
 
         let mut routable: Vec<&AccountProfile> =
@@ -149,10 +153,23 @@ impl AppState {
                 }
             }
             RoutingStrategy::RoundRobin => {
-                let idx = self.rr_cursor.fetch_add(1, Ordering::Relaxed) % routable.len();
-                routable.rotate_left(idx);
+                if let Some(key) = key.filter(|k| cfg.cache_affinity && !k.trim().is_empty()) {
+                    // Rendezvous hashing keeps other sessions stable during cooldowns.
+                    routable.sort_by_cached_key(|a| {
+                        Sha256::new()
+                            .chain_update(key)
+                            .chain_update([0])
+                            .chain_update(&a.id)
+                            .finalize()
+                    });
+                } else {
+                    let idx = self.rr_cursor.fetch_add(1, Ordering::Relaxed) % routable.len();
+                    routable.rotate_left(idx);
+                }
             }
             RoutingStrategy::LeastUsed => {
+                let mut ledger = self.usage.lock().await;
+                let usage = ledger.summaries(now);
                 routable.sort_by_key(|a| {
                     usage
                         .get(&a.id)
@@ -301,21 +318,10 @@ impl AppState {
     }
 
     pub async fn record_usage(&self, event: UsageEvent) {
-        let _ = self.store.append_usage(&event);
-        if let Ok(rebuilt) = self.store.load_usage_summaries() {
-            let mut map = self.usage.write().await;
-            *map = rebuilt;
+        let mut ledger = self.usage.lock().await;
+        if let Err(e) = self.store.append_usage(&event) {
+            tracing::warn!("Usage recorded in memory only: {e}");
         }
+        ledger.record(event, Utc::now());
     }
-}
-
-fn add_window(dst: &mut WindowUsage, src: &WindowUsage) {
-    dst.requests += src.requests;
-    dst.input_tokens += src.input_tokens;
-    dst.output_tokens += src.output_tokens;
-    dst.cached_tokens += src.cached_tokens;
-    dst.reasoning_tokens += src.reasoning_tokens;
-    dst.total_tokens += src.total_tokens;
-    dst.rate_limit_hits += src.rate_limit_hits;
-    dst.errors += src.errors;
 }

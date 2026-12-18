@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Check, Copy, Eye, EyeOff, RefreshCw } from "lucide-react";
 import {
   accountName,
+  cacheStats,
   compact,
   type DashboardSnapshot,
   type RoutingStrategy,
@@ -120,6 +121,23 @@ export function LocalApi({ data, run, busy, rotate }: Editable & { rotate: () =>
             <span className="switch" />
           </button>
         </div>
+        <div className="line">
+          <div className="grow">
+            <strong>Cache affinity</strong>
+            <p>In round-robin, keep the same cache key or Claude Code session on one ready account.</p>
+          </div>
+          <button
+            role="switch"
+            aria-label="Cache affinity"
+            aria-checked={data.cache_affinity}
+            disabled={busy || strategy !== "round_robin"}
+            onClick={() => run("update_routing", {
+              strategy, autoFailover: failover, cacheAffinity: !data.cache_affinity,
+            })}
+          >
+            <span className="switch" />
+          </button>
+        </div>
       </div>
     </>
   );
@@ -199,6 +217,7 @@ export function Settings({
 export function Usage({ data }: { data: DashboardSnapshot }) {
   const [week, setWeek] = useState(false);
   const total = week ? data.total_usage_7d : data.total_usage_5h;
+  const cache = cacheStats(total);
   return (
     <>
       <div className="usage-top">
@@ -220,16 +239,36 @@ export function Usage({ data }: { data: DashboardSnapshot }) {
           Requests: total.requests,
           Input: total.input_tokens,
           Output: total.output_tokens,
-          Cached: total.cached_tokens,
           Reasoning: total.reasoning_tokens,
           "Rate limits": total.rate_limit_hits,
+          "No usage data": total.missing_usage,
         }).map(([key, n]) => (
           <div key={key}>
             <dt>{key}</dt>
             <dd title={n.toLocaleString()}>{compact(n)}</dd>
           </div>
         ))}
+        <div>
+          <dt>Cache reads</dt>
+          <dd title={total.cache_read_input_tokens ? total.cached_tokens.toLocaleString() : "Unreported"}>
+            {cache.read}
+          </dd>
+        </div>
+        <div>
+          <dt>Cache writes</dt>
+          <dd title={total.cache_write_input_tokens ? total.cache_write_tokens.toLocaleString() : "Unreported"}>
+            {cache.written}
+          </dd>
+        </div>
+        <div>
+          <dt>Reuse{cache.partial && " (partial)"}</dt>
+          <dd title={cache.coverage}>{cache.rate}</dd>
+        </div>
       </dl>
+      <p className="cache-note" title={cache.coverage}>
+        Reads and writes are included in input. Reuse is based on {compact(total.cache_read_input_tokens)}
+        {" "}of {compact(total.input_tokens)} input tokens with known reads. A dash means unreported.
+      </p>
       <h2 className="section">By account</h2>
       <div className="group">
         {!data.accounts.length && <p className="line">No connected accounts</p>}

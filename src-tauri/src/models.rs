@@ -34,6 +34,8 @@ impl Default for RoutingStrategy {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
+    #[serde(default)]
+    pub cache_affinity: bool,
     #[serde(default = "default_oauth_name")]
     pub oauth_name: String,
     #[serde(default)]
@@ -114,6 +116,9 @@ pub struct UsageEvent {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cached_tokens: u64,
+    // Older journals used zero for both missing telemetry and genuine misses.
+    pub cache_read_reported: Option<bool>,
+    pub cache_write_tokens: Option<u64>,
     pub reasoning_tokens: u64,
     pub total_tokens: u64,
     pub status_code: u16,
@@ -126,10 +131,36 @@ pub struct WindowUsage {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cached_tokens: u64,
+    pub cache_read_input_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub cache_write_input_tokens: u64,
+    pub missing_usage: u64,
     pub reasoning_tokens: u64,
     pub total_tokens: u64,
     pub rate_limit_hits: u64,
     pub errors: u64,
+}
+
+impl WindowUsage {
+    pub fn merge(&mut self, other: &Self, op: fn(u64, u64) -> u64) {
+        macro_rules! combine {
+            ($($field:ident),+) => { $(self.$field = op(self.$field, other.$field);)+ };
+        }
+        combine!(
+            requests,
+            input_tokens,
+            output_tokens,
+            cached_tokens,
+            cache_read_input_tokens,
+            cache_write_tokens,
+            cache_write_input_tokens,
+            missing_usage,
+            reasoning_tokens,
+            total_tokens,
+            rate_limit_hits,
+            errors
+        );
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -164,6 +195,7 @@ pub struct PublicAccount {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DashboardSnapshot {
+    pub cache_affinity: bool,
     pub oauth_name: String,
     pub proxy_base_url: String,
     pub proxy_api_key: String,

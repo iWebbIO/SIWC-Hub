@@ -2,6 +2,7 @@ import { useState, type ReactNode } from "react";
 import { ChevronDown, ExternalLink, LogOut, Pencil, Pin, RefreshCw, RotateCcw } from "lucide-react";
 import {
   accountName,
+  cacheStats,
   compact,
   type DashboardSnapshot,
   type PublicAccount,
@@ -102,6 +103,7 @@ export function Accounts({
           const open = a.id === expanded;
           const name = accountName(a);
           const usage = a.usage.all_time;
+          const cache = cacheStats(usage);
           const note =
             a.health === "no_plan_scope" ? "Reconnect to allow ChatGPT plan usage." : a.last_error;
           return (
@@ -139,7 +141,11 @@ export function Accounts({
                     {note && <p className="warning">{note}</p>}
                     <p>
                       All time · {compact(usage.input_tokens)} in · {compact(usage.output_tokens)}{" "}
-                      out · {compact(usage.cached_tokens)} cached
+                      out
+                    </p>
+                    <p title={cache.coverage}>
+                      Cache · {cache.read} read · {cache.written} written · {cache.rate} reuse
+                      {cache.partial && " (partial)"}
                     </p>
                     <p>
                       {a.models.length} {a.models.length === 1 ? "model" : "models"} ·{" "}

@@ -187,10 +187,14 @@ async fn update_routing(
     state: State<'_, Arc<AppState>>,
     strategy: RoutingStrategy,
     auto_failover: bool,
+    cache_affinity: Option<bool>,
 ) -> Result<DashboardSnapshot, String> {
     let mut cfg = state.config.write().await;
     cfg.routing_strategy = strategy;
     cfg.auto_failover = auto_failover;
+    if let Some(enabled) = cache_affinity {
+        cfg.cache_affinity = enabled;
+    }
     state.store.save_config(&cfg).map_err(|e| e.to_string())?;
     drop(cfg);
     Ok(state.snapshot().await)

@@ -18,6 +18,10 @@ export interface WindowUsage {
   input_tokens: number;
   output_tokens: number;
   cached_tokens: number;
+  cache_read_input_tokens: number;
+  cache_write_tokens: number;
+  cache_write_input_tokens: number;
+  missing_usage: number;
   reasoning_tokens: number;
   total_tokens: number;
   rate_limit_hits: number;
@@ -52,6 +56,7 @@ export interface PublicAccount {
 }
 
 export interface DashboardSnapshot {
+  cache_affinity: boolean;
   oauth_name: string;
   proxy_base_url: string;
   proxy_api_key: string;
@@ -71,3 +76,19 @@ export const accountName = (account: PublicAccount) =>
   account.label || account.name || account.email.split("@")[0];
 export const compact = (n: number) =>
   n.toLocaleString(undefined, { notation: "compact", maximumFractionDigits: 1 });
+
+export function cacheStats(u: WindowUsage) {
+  const reads = u.cache_read_input_tokens;
+  const writes = u.cache_write_input_tokens;
+  const partial = reads < u.input_tokens || u.missing_usage > 0;
+  const rate = reads
+    ? (u.cached_tokens / reads).toLocaleString(undefined, { style: "percent", maximumFractionDigits: 2 })
+    : "—";
+  return {
+    read: reads ? compact(u.cached_tokens) : "—",
+    written: writes ? compact(u.cache_write_tokens) : "—",
+    rate,
+    partial,
+    coverage: `Cache reads reported for ${reads.toLocaleString()} of ${u.input_tokens.toLocaleString()} input tokens. Writes reported for ${writes.toLocaleString()}.`,
+  };
+}
