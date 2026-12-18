@@ -9,10 +9,10 @@ so installing replaces the whole app in one step.
 
 - About 30 seconds after launch, and every two hours while the app runs,
   the app quietly checks its channel's feed (`latest.json` on this repo's
-  GitHub releases). Automatic checks can be turned off in the **Updates**
-  row at the bottom of the main page; **Check now** works any time.
-- When a check finds a newer signed release, a reserved slot in the header
-  shows an **Update available** badge (nothing else in the header moves),
+  GitHub releases). Automatic checks can be turned off under **Settings → Software**;
+  **Check now** works any time.
+- When a check finds a newer signed release, a reserved slot in the sidebar
+  shows an **Update available** badge,
   and the Updates row shows the new version.
 - Clicking either opens a confirmation with the target version, the
   release date and the release notes. One click on **Install and restart**
@@ -31,7 +31,7 @@ announced: the console never sends a URL.
 
 ## Channels
 
-Two apps come from this codebase, with separate identities, data folders,
+Two apps come from this codebase, with separate identities, updater
 feeds and signing keys, so a nightly install is never offered a stable
 build or the reverse:
 
@@ -89,7 +89,8 @@ unsigned and publish nothing.
 
 ## Cutting a stable release
 
-Bump `version` in `package.json`, `src-tauri/Cargo.toml` and
+For custom in-app release notes add `docs/releases/vX.Y.Z.md` before tagging.
+Bump `version` in `package.json`, `src-tauri/Cargo.toml`, their lockfiles and
 `src-tauri/tauri.conf.json` together, push `main`, then tag and push
 `vX.Y.Z`. The workflow refuses a tag that does not match
 `tauri.conf.json`. Only a plain `vX.Y.Z` tag writes the stable feed,

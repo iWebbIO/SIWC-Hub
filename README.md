@@ -4,6 +4,16 @@ A local-first **Tauri v2** desktop application for **Sign in with ChatGPT OSS (S
 
 > **Personal / local use only.** OpenAI's SIWC-OSS ChatGPT plan usage flow is intended for open-source and locally run tools on your own machine.
 
+## Desktop controls
+
+- **Accounts** opens first. Choose **Add account**, then sign in in your browser. **Cancel sign-in** or **Esc** stops an add or reconnect attempt. Close the browser tab yourself if it stays open.
+- Expand an account to rename it locally, pin it, refresh models, reconnect, check plan limits or sign out. Clear the label to restore the profile name.
+- **Usage** shows local totals and each account's share for the last five hours or seven days.
+- **Local API** has the URL, key, client examples, routing strategy and failover switch. Rotating the key requires updating your clients.
+- **Settings** has appearance, OAuth name and updates. The OAuth name is sent as `agent_name_hint` during new registrations. Reconnecting uses the previously issued client ID. Changing the hint does not rename an existing registration at OpenAI.
+
+Use Ctrl (⌘ on macOS) with 1–4 to switch panes, or with comma to open Settings.
+
 ## Features
 
 - **Full SIWC-OSS OAuth 2.0 + OIDC + PKCE (S256)** in Rust:
@@ -47,14 +57,14 @@ npm run tauri build
 
 ## Using the Local OpenAI-Compatible Endpoint
 
-Point any OpenAI SDK or coding agent at the local endpoint shown in the app header (default `http://127.0.0.1:8787/v1`) with the local API key generated on first launch (stored in `~/.config/siwc-hub/config.json`, never sent to OpenAI):
+Point any OpenAI SDK or coding agent at the endpoint shown in **Local API** (default `http://127.0.0.1:8787/v1`) with the local API key generated on first launch (stored in `~/.config/siwc-hub/config.json`, never sent to OpenAI):
 
 ```python
 from openai import OpenAI
 
 client = OpenAI(
     base_url="http://127.0.0.1:8787/v1",
-    api_key="siwc-local-...",  # copy from SIWC Hub header
+    api_key="siwc-local-...",  # copy from Local API
 )
 
 # Chat Completions (translated to SIWC Responses API)
@@ -74,7 +84,7 @@ print(r.output_text)
 
 ## Updates
 
-Desktop builds check for a newer signed release on launch and every two hours (toggleable in the Updates row at the bottom of the page) and install it on one click when asked. Nightly installs follow the rolling nightly prerelease; stable installs follow tagged releases. The mechanism, channels and signing keys are documented in [docs/updating.md](docs/updating.md).
+Desktop builds check for a newer signed release on launch and every two hours (toggleable in Settings → Software) and install it on one click when asked. Nightly installs follow the rolling nightly prerelease; stable installs follow tagged releases. The mechanism, channels and signing keys are documented in [docs/updating.md](docs/updating.md).
 
 ## Security Notes
 

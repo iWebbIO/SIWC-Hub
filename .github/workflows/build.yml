@@ -338,6 +338,9 @@ jobs:
           Installed copies update themselves: SIWC Hub checks this release on launch and every 2 hours, verifies the download, and installs it on your click.
 
           Downloads are available for Windows (.exe/.msi), Linux (.AppImage/.deb/.rpm) and macOS (.dmg)."
+            if [ -s "docs/releases/$TAG.md" ]; then
+              body="$(cat "docs/releases/$TAG.md")"
+            fi
           else
             name="SIWC Hub Nightly ($(date -u +%Y-%m-%d) · ${SHA:0:7})"
             body="Automated nightly prerelease of SIWC Hub, rebuilt on every commit to \`main\`.
