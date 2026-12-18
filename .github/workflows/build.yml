@@ -242,6 +242,7 @@ jobs:
             fi
             printf '%s' "$1"
           }
+          find "$bundle" -maxdepth 2 -type f | sort || true
           case "$RUNNER_OS" in
             Windows)
               exe=( "$bundle"/nsis/*.exe );            sig=( "$bundle"/nsis/*.exe.sig )
@@ -265,10 +266,20 @@ jobs:
               ;;
             macOS)
               dmg=( "$bundle"/dmg/*.dmg )
-              arc=( "$bundle"/macos/*.app.tar.gz );   sig=( "$bundle"/macos/*.app.tar.gz.sig )
               cp "$(one dmg "${dmg[@]}")" staged/SIWC-Hub-aarch64.dmg
-              cp "$(one app archive "${arc[@]}")" staged/SIWC-Hub-aarch64.app.tar.gz
-              cp "$(one signature "${sig[@]}")" staged/SIWC-Hub-aarch64.app.tar.gz.sig
+              # The bundle can hold more than one .app.tar.gz; the update
+              # archive is the one its .sig sits beside (the pair must
+              # verify together, whichever name Tauri gave them).
+              arc=""
+              for f in "$bundle"/macos/*.app.tar.gz; do
+                if [ -f "$f.sig" ]; then arc="$f"; fi
+              done
+              if [ -z "$arc" ]; then
+                echo "::error::no .app.tar.gz with a .sig beside it in $bundle/macos"
+                exit 1
+              fi
+              cp "$arc" staged/SIWC-Hub-aarch64.app.tar.gz
+              cp "$arc.sig" staged/SIWC-Hub-aarch64.app.tar.gz.sig
               ;;
           esac
           ls -la staged
