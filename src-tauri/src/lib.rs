@@ -21,65 +21,112 @@ async fn get_dashboard(state: State<'_, Arc<AppState>>) -> Result<DashboardSnaps
 }
 
 #[tauri::command]
-async fn add_account(
+async fn sign_in(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
+    request_id: String,
+    account_id: Option<String>,
+    force_consent: bool,
 ) -> Result<DashboardSnapshot, String> {
-    let host_id = state.config.read().await.ext_agent_host_id.clone();
-    let pending = start_auth_flow(AuthFlowRequest {
-        host_id,
-        existing: None,
-        force_consent: false,
-    })
-    .await
-    .map_err(|e| e.to_string())?;
-
-    app.opener()
-        .open_url(&pending.authorize_url, None::<&str>)
-        .map_err(|e| format!("Failed to open system browser: {}", e))?;
-
-    let profile = complete_auth_flow(&state.http, pending)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    state.upsert_account(profile).await?;
+    let profile = state
+        .sign_ins
+        .run(request_id, async {
+            let cfg = state.config.read().await.clone();
+            let existing = match account_id {
+                Some(id) => Some(
+                    state
+                        .accounts
+                        .read()
+                        .await
+                        .iter()
+                        .find(|a| a.id == id)
+                        .cloned()
+                        .ok_or("Account not found")?,
+                ),
+                None => None,
+            };
+            let pending = start_auth_flow(AuthFlowRequest {
+                host_id: cfg.ext_agent_host_id,
+                oauth_name: cfg.oauth_name,
+                existing,
+                force_consent,
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+            app.opener()
+                .open_url(&pending.authorize_url, None::<&str>)
+                .map_err(|e| format!("Failed to open system browser: {}", e))?;
+            complete_auth_flow(&state.http, pending)
+                .await
+                .map_err(|e| e.to_string())
+        })
+        .await?;
+    if let Some(profile) = profile {
+        state.upsert_account(profile).await?;
+    }
     Ok(state.snapshot().await)
 }
 
 #[tauri::command]
-async fn reconnect_account(
-    app: AppHandle,
+async fn cancel_sign_in(
+    state: State<'_, Arc<AppState>>,
+    request_id: String,
+) -> Result<bool, String> {
+    Ok(state.sign_ins.cancel(&request_id).await)
+}
+
+fn clean_name(value: &str) -> Result<String, String> {
+    let name = value.trim();
+    if name.chars().count() > 64 || name.chars().any(char::is_control) {
+        return Err("Use a single line of up to 64 characters.".into());
+    }
+    Ok(name.to_owned())
+}
+
+#[tauri::command]
+async fn set_oauth_name(
+    state: State<'_, Arc<AppState>>,
+    name: String,
+) -> Result<DashboardSnapshot, String> {
+    let name = clean_name(&name)?;
+    if name.is_empty() {
+        return Err("Enter an OAuth name.".into());
+    }
+    let mut cfg = state.config.write().await;
+    let mut next = cfg.clone();
+    next.oauth_name = name;
+    state.store.save_config(&next).map_err(|e| e.to_string())?;
+    *cfg = next;
+    drop(cfg);
+    Ok(state.snapshot().await)
+}
+
+#[tauri::command]
+async fn rename_account(
     state: State<'_, Arc<AppState>>,
     account_id: String,
-    force_consent: bool,
+    name: String,
 ) -> Result<DashboardSnapshot, String> {
-    let host_id = state.config.read().await.ext_agent_host_id.clone();
-    let existing = {
-        let accounts = state.accounts.read().await;
-        accounts
-            .iter()
-            .find(|a| a.id == account_id)
-            .cloned()
-            .ok_or_else(|| "Account not found".to_string())?
-    };
-
-    let pending = start_auth_flow(AuthFlowRequest {
-        host_id,
-        existing: Some(existing),
-        force_consent,
-    })
-    .await
-    .map_err(|e| e.to_string())?;
-
-    app.opener()
-        .open_url(&pending.authorize_url, None::<&str>)
-        .map_err(|e| format!("Failed to open system browser: {}", e))?;
-
-    let profile = complete_auth_flow(&state.http, pending)
+    let label = clean_name(&name)?;
+    let mut cfg = state.config.write().await;
+    if !state
+        .accounts
+        .read()
         .await
-        .map_err(|e| e.to_string())?;
-
-    state.upsert_account(profile).await?;
+        .iter()
+        .any(|a| a.id == account_id)
+    {
+        return Err("Account not found".into());
+    }
+    let mut next = cfg.clone();
+    if label.is_empty() {
+        next.account_labels.remove(&account_id);
+    } else {
+        next.account_labels.insert(account_id, label);
+    }
+    state.store.save_config(&next).map_err(|e| e.to_string())?;
+    *cfg = next;
+    drop(cfg);
     Ok(state.snapshot().await)
 }
 
@@ -102,19 +149,15 @@ async fn sign_out_account(
         acc
     };
 
-    revoke_account(&state.http, &removed).await;
-
     let mut cfg = state.config.write().await;
+    cfg.account_labels.remove(&account_id);
     if cfg.active_account_id.as_deref() == Some(account_id.as_str()) {
-        cfg.active_account_id = state
-            .accounts
-            .read()
-            .await
-            .first()
-            .map(|a| a.id.clone());
-        state.store.save_config(&cfg).map_err(|e| e.to_string())?;
+        cfg.active_account_id = state.accounts.read().await.first().map(|a| a.id.clone());
     }
-
+    let saved = state.store.save_config(&cfg);
+    drop(cfg);
+    revoke_account(&state.http, &removed).await;
+    saved.map_err(|e| e.to_string())?;
     Ok(state.snapshot().await)
 }
 
@@ -194,8 +237,10 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_dashboard,
-            add_account,
-            reconnect_account,
+            sign_in,
+            cancel_sign_in,
+            set_oauth_name,
+            rename_account,
             sign_out_account,
             set_active_account,
             refresh_account_models,

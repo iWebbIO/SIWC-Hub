@@ -20,6 +20,7 @@ pub struct AppState {
     pub accounts: RwLock<Vec<AccountProfile>>,
     pub usage: RwLock<HashMap<String, AccountUsageSummary>>,
     pub refresh_locks: RefreshLocks,
+    pub sign_ins: crate::siwc::SignIns,
     pub rr_cursor: AtomicUsize,
     pub proxy_running: AtomicBool,
 }
@@ -41,6 +42,7 @@ impl AppState {
             accounts: RwLock::new(accounts),
             usage: RwLock::new(usage),
             refresh_locks: RefreshLocks::default(),
+            sign_ins: crate::siwc::SignIns::default(),
             rr_cursor: AtomicUsize::new(0),
             proxy_running: AtomicBool::new(false),
         }))
@@ -62,6 +64,7 @@ impl AppState {
                 add_window(&mut total_7d, &u.window_7d);
                 let is_active = cfg.active_account_id.as_deref() == Some(acc.id.as_str());
                 PublicAccount {
+                    label: cfg.account_labels.get(&acc.id).cloned(),
                     id: acc.id,
                     client_id: acc.client_id,
                     email: acc.email,
@@ -82,6 +85,7 @@ impl AppState {
             .collect();
 
         DashboardSnapshot {
+            oauth_name: cfg.oauth_name,
             proxy_base_url: format!("http://127.0.0.1:{}/v1", cfg.proxy_port),
             proxy_api_key: cfg.proxy_api_key,
             proxy_running: self.proxy_running.load(Ordering::Relaxed),
@@ -96,12 +100,15 @@ impl AppState {
         }
     }
 
-    pub async fn upsert_account(&self, profile: AccountProfile) -> Result<(), String> {
+    pub async fn upsert_account(&self, mut profile: AccountProfile) -> Result<(), String> {
         let mut accounts = self.accounts.write().await;
         if let Some(slot) = accounts
             .iter_mut()
             .find(|a| a.id == profile.id || a.client_id == profile.client_id)
         {
+            // A returning registration keeps its local label, pin and usage history.
+            profile.id = slot.id.clone();
+            profile.created_at = slot.created_at;
             *slot = profile.clone();
         } else {
             accounts.push(profile.clone());
@@ -225,10 +232,7 @@ impl AppState {
             slot.models = models;
             slot.updated_at = Utc::now();
             if slot.health == AccountHealth::RateLimited
-                && slot
-                    .cooldown_until
-                    .map(|t| Utc::now() >= t)
-                    .unwrap_or(true)
+                && slot.cooldown_until.map(|t| Utc::now() >= t).unwrap_or(true)
             {
                 slot.health = AccountHealth::Ready;
                 slot.cooldown_until = None;
@@ -260,7 +264,10 @@ impl AppState {
                 (403, Some("subscription_sharing_user_not_eligible")) => {
                     slot.health = AccountHealth::NotEligible;
                     slot.last_error = message.or_else(|| {
-                        Some("Account or workspace is not eligible for ChatGPT plan usage".to_string())
+                        Some(
+                            "Account or workspace is not eligible for ChatGPT plan usage"
+                                .to_string(),
+                        )
                     });
                 }
                 (401, _) => {

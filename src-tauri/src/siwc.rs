@@ -1,7 +1,7 @@
 use crate::models::{
-    AccountHealth, AccountProfile, ModelInfo, SIWC_AGENT_NAME_HINT, SIWC_AUTHORIZE_URL,
-    SIWC_DYNAMIC_CLIENT_ID, SIWC_FULL_SCOPES, SIWC_ISSUER, SIWC_JWKS_URL, SIWC_PLAN_SCOPE,
-    SIWC_RESOURCE, SIWC_REVOKE_URL, SIWC_TOKEN_URL,
+    AccountHealth, AccountProfile, ModelInfo, SIWC_AUTHORIZE_URL, SIWC_DYNAMIC_CLIENT_ID,
+    SIWC_FULL_SCOPES, SIWC_ISSUER, SIWC_JWKS_URL, SIWC_PLAN_SCOPE, SIWC_RESOURCE, SIWC_REVOKE_URL,
+    SIWC_TOKEN_URL,
 };
 use axum::extract::{Query, State};
 use axum::response::Html;
@@ -88,6 +88,7 @@ struct RawModelEntry {
 }
 
 pub struct AuthFlowRequest {
+    pub oauth_name: String,
     pub host_id: String,
     pub existing: Option<AccountProfile>,
     pub force_consent: bool,
@@ -101,7 +102,59 @@ pub struct PendingAuthFlow {
     pub code_verifier: String,
     pub expected_client_id: Option<String>,
     pub existing_profile: Option<AccountProfile>,
-    pub rx: oneshot::Receiver<CallbackQuery>,
+    listener: TcpListener,
+}
+
+struct Attempt {
+    id: String,
+    stop: Option<oneshot::Sender<()>>,
+}
+
+#[derive(Default)]
+pub struct SignIns(Mutex<Option<Attempt>>);
+
+impl SignIns {
+    pub async fn cancel(&self, id: &str) -> bool {
+        let mut active = self.0.lock().await;
+        let Some(attempt) = active.as_mut().filter(|a| a.id == id) else {
+            return false;
+        };
+        if let Some(stop) = attempt.stop.take() {
+            let _ = stop.send(());
+        }
+        true
+    }
+
+    // Only the winner of the final lock may commit a profile. An accepted
+    // cancellation wins even if the HTTP request completed in the same poll.
+    pub async fn run<T>(
+        &self,
+        id: String,
+        login: impl std::future::Future<Output = Result<T, String>>,
+    ) -> Result<Option<T>, String> {
+        let (stop, cancelled) = oneshot::channel();
+        {
+            let mut active = self.0.lock().await;
+            if active.is_some() {
+                return Err("A sign-in is already in progress.".into());
+            }
+            *active = Some(Attempt {
+                id,
+                stop: Some(stop),
+            });
+        }
+        let result = tokio::select! {
+            biased;
+            _ = cancelled => Ok(None),
+            result = login => result.map(Some),
+        };
+        let active = self.0.lock().await.take();
+        if active.and_then(|a| a.stop).is_some() {
+            result
+        } else {
+            Ok(None)
+        }
+    }
 }
 
 fn random_b64url(num_bytes: usize) -> String {
@@ -143,7 +196,7 @@ pub async fn start_auth_flow(req: AuthFlowRequest) -> Result<PendingAuthFlow, Si
             }
         } else {
             q.append_pair("client_id", SIWC_DYNAMIC_CLIENT_ID);
-            q.append_pair("agent_name_hint", SIWC_AGENT_NAME_HINT);
+            q.append_pair("agent_name_hint", &req.oauth_name);
         }
         q.append_pair("ext_agent_host_id", &req.host_id);
         q.append_pair("response_type", "code");
@@ -156,18 +209,6 @@ pub async fn start_auth_flow(req: AuthFlowRequest) -> Result<PendingAuthFlow, Si
         q.append_pair("code_challenge_method", "S256");
     }
 
-    let (tx, rx) = oneshot::channel::<CallbackQuery>();
-    let tx_holder = Arc::new(Mutex::new(Some(tx)));
-
-    let app = Router::new()
-        .route("/auth/callback", get(handle_callback))
-        .with_state(tx_holder);
-
-    tokio::spawn(async move {
-        let server = axum::serve(listener, app);
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(300), server).await;
-    });
-
     Ok(PendingAuthFlow {
         authorize_url: url.to_string(),
         redirect_uri,
@@ -176,7 +217,7 @@ pub async fn start_auth_flow(req: AuthFlowRequest) -> Result<PendingAuthFlow, Si
         code_verifier,
         expected_client_id: req.existing.as_ref().map(|a| a.client_id.clone()),
         existing_profile: req.existing,
-        rx,
+        listener,
     })
 }
 
@@ -192,8 +233,8 @@ async fn handle_callback(
         Html(
             r#"<!doctype html><html><body style="font-family:system-ui,-apple-system,sans-serif;background:#0b0f14;color:#e6edf3;display:grid;place-items:center;height:100vh;margin:0">
             <div style="text-align:center;max-width:420px;padding:32px;border:1px solid #1f2937;border-radius:14px;background:#111827">
-              <h2 style="margin:0 0 8px">Connected to SIWC Hub</h2>
-              <p style="color:#9ca3af;margin:0">Authentication completed. You can close this browser tab and return to SIWC Hub.</p>
+              <h2 style="margin:0 0 8px">Return to SIWC Hub</h2>
+              <p style="color:#9ca3af;margin:0">You can close this tab. Check the app for your sign-in status.</p>
             </div></body></html>"#
                 .to_string(),
         )
@@ -215,10 +256,20 @@ pub async fn complete_auth_flow(
     http: &Client,
     pending: PendingAuthFlow,
 ) -> Result<AccountProfile, SiwcError> {
-    let cb = tokio::time::timeout(std::time::Duration::from_secs(300), pending.rx)
-        .await
-        .map_err(|_| SiwcError::Timeout)?
-        .map_err(|_| SiwcError::OAuth("Callback channel closed".to_string()))?;
+    let (tx, rx) = oneshot::channel::<CallbackQuery>();
+    let app = Router::new()
+        .route("/auth/callback", get(handle_callback))
+        .with_state(Arc::new(Mutex::new(Some(tx))));
+    // Keep the socket in this future. Dropping it on cancel, failure, or
+    // timeout immediately stops accepting browser callbacks.
+    let cb = tokio::select! {
+        result = async { axum::serve(pending.listener, app).await } => {
+            result?;
+            return Err(SiwcError::OAuth("Callback server stopped".into()));
+        }
+        _ = tokio::time::sleep(std::time::Duration::from_secs(300)) => return Err(SiwcError::Timeout),
+        result = rx => result.map_err(|_| SiwcError::OAuth("Callback channel closed".into()))?,
+    };
 
     if cb.state.as_deref() != Some(pending.state.as_str()) {
         return Err(SiwcError::OAuth("OAuth state mismatch".to_string()));
@@ -321,7 +372,9 @@ pub async fn complete_auth_flow(
         client_id: issued_client_id,
         issuer: SIWC_ISSUER.to_string(),
         subject: claims.sub,
-        email: claims.email.unwrap_or_else(|| "unknown@chatgpt".to_string()),
+        email: claims
+            .email
+            .unwrap_or_else(|| "unknown@chatgpt".to_string()),
         name: claims.name,
         picture: claims.picture,
         id_token,
@@ -366,8 +419,7 @@ async fn verify_id_token(
         .find(&kid)
         .ok_or_else(|| SiwcError::IdToken(format!("No matching JWKS key for kid={}", kid)))?;
 
-    let decoding_key =
-        DecodingKey::from_jwk(jwk).map_err(|e| SiwcError::IdToken(e.to_string()))?;
+    let decoding_key = DecodingKey::from_jwk(jwk).map_err(|e| SiwcError::IdToken(e.to_string()))?;
 
     let mut validation = Validation::new(Algorithm::RS256);
     validation.set_issuer(&[SIWC_ISSUER]);
@@ -388,12 +440,14 @@ pub async fn refresh_account_tokens(
     http: &Client,
     account: &AccountProfile,
 ) -> Result<AccountProfile, SiwcError> {
-    let refresh_token = account.refresh_token.as_deref().ok_or_else(|| {
-        SiwcError::RefreshFailed {
-            code: "missing_refresh_token".to_string(),
-            message: "No refresh token saved; sign in again".to_string(),
-        }
-    })?;
+    let refresh_token =
+        account
+            .refresh_token
+            .as_deref()
+            .ok_or_else(|| SiwcError::RefreshFailed {
+                code: "missing_refresh_token".to_string(),
+                message: "No refresh token saved; sign in again".to_string(),
+            })?;
 
     let form = [
         ("grant_type", "refresh_token"),
@@ -410,9 +464,7 @@ pub async fn refresh_account_tokens(
             .as_ref()
             .and_then(|p| p.error.clone())
             .unwrap_or_else(|| "refresh_error".to_string());
-        let message = parsed
-            .and_then(|p| p.error_description)
-            .unwrap_or(body);
+        let message = parsed.and_then(|p| p.error_description).unwrap_or(body);
         return Err(SiwcError::RefreshFailed { code, message });
     }
 
@@ -508,5 +560,110 @@ impl RefreshLocks {
         map.entry(account_id.to_string())
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn abandoning_login_releases_callback_port() {
+        let pending = start_auth_flow(AuthFlowRequest {
+            oauth_name: "Hub".into(),
+            host_id: "test".into(),
+            existing: None,
+            force_consent: false,
+        })
+        .await
+        .unwrap();
+        let uri = Url::parse(&pending.redirect_uri).unwrap();
+        let address = ([127, 0, 0, 1], uri.port().unwrap());
+        drop(pending);
+        tokio::task::yield_now().await;
+        assert!(TcpListener::bind(SocketAddr::from(address)).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn callback_reports_provider_denial_without_contacting_token_endpoint() {
+        let pending = start_auth_flow(AuthFlowRequest {
+            oauth_name: "Hub".into(),
+            host_id: "test".into(),
+            existing: None,
+            force_consent: false,
+        })
+        .await
+        .unwrap();
+        let url = format!(
+            "{}?state={}&error=access_denied",
+            pending.redirect_uri, pending.state
+        );
+        let http = Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(3))
+            .build()
+            .unwrap();
+        let (result, page) = tokio::join!(complete_auth_flow(&http, pending), http.get(url).send());
+        assert!(matches!(result, Err(SiwcError::OAuth(e)) if e.contains("access_denied")));
+        assert!(page.unwrap().status().is_success());
+    }
+
+    #[tokio::test]
+    async fn registration_uses_saved_name_without_injecting_parameters() {
+        let pending = start_auth_flow(AuthFlowRequest {
+            host_id: "test".into(),
+            oauth_name: "Studio & lab".into(),
+            existing: None,
+            force_consent: false,
+        })
+        .await
+        .unwrap();
+        let url = Url::parse(&pending.authorize_url).unwrap();
+        let params: HashMap<_, _> = url.query_pairs().collect();
+        assert_eq!(params["agent_name_hint"], "Studio & lab");
+        assert_eq!(params["client_id"], "dynamic_agent_client");
+    }
+
+    #[tokio::test]
+    async fn cancellation_disallows_commit_and_does_not_affect_retry() {
+        let attempts = SignIns::default();
+        let result = attempts
+            .run("first".into(), async {
+                assert!(!attempts.cancel("wrong").await);
+                assert!(attempts.cancel("first").await);
+                Ok("late profile")
+            })
+            .await
+            .unwrap();
+        assert_eq!(result, None);
+        let retry = attempts
+            .run("second".into(), async {
+                assert!(!attempts.cancel("first").await);
+                Ok("fresh profile")
+            })
+            .await
+            .unwrap();
+        assert_eq!(retry, Some("fresh profile"));
+    }
+
+    #[tokio::test]
+    async fn cancel_interrupts_wait_and_blocks_overlapping_login() {
+        let attempts = SignIns::default();
+        let (ready, started) = oneshot::channel();
+        let waiting = attempts.run("one".into(), async {
+            ready.send(()).unwrap();
+            std::future::pending::<Result<(), String>>().await
+        });
+        let cancel = async {
+            started.await.unwrap();
+            assert!(attempts.run("two".into(), async { Ok(()) }).await.is_err());
+            assert!(attempts.cancel("one").await);
+        };
+        let (result, _) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::join!(waiting, cancel)
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.unwrap(), None);
     }
 }

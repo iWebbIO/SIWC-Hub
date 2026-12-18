@@ -10,6 +10,9 @@ pub const SIWC_JWKS_URL: &str = "https://auth.openai.com/.well-known/jwks.json";
 pub const SIWC_RESOURCE: &str = "https://api.openai.com/v1";
 pub const SIWC_DYNAMIC_CLIENT_ID: &str = "dynamic_agent_client";
 pub const SIWC_AGENT_NAME_HINT: &str = "SIWC Hub";
+pub fn default_oauth_name() -> String {
+    SIWC_AGENT_NAME_HINT.to_owned()
+}
 pub const SIWC_PLAN_SCOPE: &str = "chatgpt.tokens.use.direct";
 pub const SIWC_FULL_SCOPES: &str =
     "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct";
@@ -31,6 +34,10 @@ impl Default for RoutingStrategy {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
+    #[serde(default = "default_oauth_name")]
+    pub oauth_name: String,
+    #[serde(default)]
+    pub account_labels: HashMap<String, String>,
     pub ext_agent_host_id: String,
     pub proxy_port: u16,
     pub proxy_api_key: String,
@@ -137,6 +144,7 @@ pub struct AccountUsageSummary {
 /// Safe projection sent to the Tauri frontend (tokens are stripped).
 #[derive(Debug, Clone, Serialize)]
 pub struct PublicAccount {
+    pub label: Option<String>,
     pub id: String,
     pub client_id: String,
     pub email: String,
@@ -156,6 +164,7 @@ pub struct PublicAccount {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DashboardSnapshot {
+    pub oauth_name: String,
     pub proxy_base_url: String,
     pub proxy_api_key: String,
     pub proxy_running: bool,

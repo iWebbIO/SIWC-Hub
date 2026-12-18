@@ -1,4 +1,6 @@
-use crate::models::{AccountProfile, AccountUsageSummary, AppConfig, RoutingStrategy, UsageEvent, WindowUsage};
+use crate::models::{
+    AccountProfile, AccountUsageSummary, AppConfig, RoutingStrategy, UsageEvent, WindowUsage,
+};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use chrono::{Duration, Utc};
@@ -56,6 +58,8 @@ impl Store {
         let mut key_bytes = [0u8; 24];
         rand::thread_rng().fill_bytes(&mut key_bytes);
         let cfg = AppConfig {
+            oauth_name: crate::models::default_oauth_name(),
+            account_labels: HashMap::new(),
             ext_agent_host_id: format!("urn:uuid:{}", Uuid::new_v4()),
             proxy_port: 8787,
             proxy_api_key: format!("siwc-local-{}", URL_SAFE_NO_PAD.encode(key_bytes)),
@@ -95,7 +99,9 @@ impl Store {
         Ok(())
     }
 
-    pub fn load_usage_summaries(&self) -> Result<HashMap<String, AccountUsageSummary>, StorageError> {
+    pub fn load_usage_summaries(
+        &self,
+    ) -> Result<HashMap<String, AccountUsageSummary>, StorageError> {
         let path = self.usage_path();
         if !path.exists() {
             return Ok(HashMap::new());
@@ -141,7 +147,9 @@ fn apply_event(w: &mut WindowUsage, ev: &UsageEvent) {
     w.cached_tokens += ev.cached_tokens;
     w.reasoning_tokens += ev.reasoning_tokens;
     w.total_tokens += ev.total_tokens;
-    if ev.status_code == 429 || ev.error_code.as_deref() == Some("subscription_sharing_usage_limit_exceeded") {
+    if ev.status_code == 429
+        || ev.error_code.as_deref() == Some("subscription_sharing_usage_limit_exceeded")
+    {
         w.rate_limit_hits += 1;
     }
     if ev.status_code >= 400 || ev.error_code.is_some() {
@@ -152,10 +160,7 @@ fn apply_event(w: &mut WindowUsage, ev: &UsageEvent) {
 fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<(), StorageError> {
     let tmp = path.with_extension(format!("tmp.{}", Uuid::new_v4()));
     {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
+        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
         set_file_permissions(&tmp);
         f.write_all(bytes)?;
         f.sync_all()?;
@@ -182,3 +187,22 @@ fn set_dir_permissions(path: &Path) {
 
 #[cfg(not(unix))]
 fn set_dir_permissions(_path: &Path) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_settings_keep_their_identity_and_default_oauth_name() {
+        let cfg: AppConfig = serde_json::from_value(serde_json::json!({
+            "ext_agent_host_id": "old-host", "proxy_port": 8787, "proxy_api_key": "old-key",
+            "routing_strategy": "pinned", "auto_failover": false, "active_account_id": "a"
+        }))
+        .unwrap();
+        let saved = serde_json::to_value(cfg).unwrap();
+        assert_eq!(saved["oauth_name"], "SIWC Hub");
+        assert_eq!(saved["proxy_api_key"], "old-key");
+        assert_eq!(saved["ext_agent_host_id"], "old-host");
+        assert_eq!(saved["active_account_id"], "a");
+    }
+}
