@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Check, Copy, Eye, EyeOff, RefreshCw } from "lucide-react";
+import { Check, Copy, Eye, EyeOff, FolderOpen, RefreshCw } from "lucide-react";
 import {
   accountName,
   cacheStats,
@@ -151,12 +151,17 @@ export function Settings({
   setTheme,
   version,
   updates,
+  openLogs,
 }: Editable & {
   theme: string;
   setTheme: (theme: string) => void;
   version: string | null;
   updates: () => void;
+  openLogs: () => void;
 }) {
+  const [portDraft, setPortDraft] = useState<string | null>(null);
+  const port = portDraft ?? String(data.proxy_port);
+  const portValid = /^\d+$/.test(port) && Number(port) >= 1024 && Number(port) <= 65535;
   const [draft, setDraft] = useState<string | null>(null);
   const name = draft ?? data.oauth_name;
   return (
@@ -177,6 +182,45 @@ export function Settings({
             ))}
           </div>
         </div>
+        <div className="line">
+          <div className="grow">
+            <strong>Keep running when the window is closed</strong>
+            <p>The local API stays available from the tray.</p>
+          </div>
+          <button
+            role="switch"
+            aria-label="Keep running when the window is closed"
+            aria-checked={data.run_in_background}
+            disabled={busy}
+            onClick={() => run("set_run_in_background", { enabled: !data.run_in_background })}
+          >
+            <span className="switch" />
+          </button>
+        </div>
+        <form
+          className="field"
+          noValidate
+          onSubmit={async (e) => {
+            e.preventDefault();
+            if (portValid && (await run("set_proxy_port", { port: Number(port) })))
+              setPortDraft(null);
+          }}
+        >
+          <label htmlFor="port">Proxy port</label>
+          <p>1024 to 65535. After a change, update the base URL in each client.</p>
+          <div className="editor">
+            <input
+              id="port"
+              inputMode="numeric"
+              value={port}
+              maxLength={5}
+              aria-invalid={!portValid}
+              disabled={busy}
+              onChange={(e) => setPortDraft(e.target.value)}
+            />
+            <button disabled={!portValid || Number(port) === data.proxy_port || busy}>Save</button>
+          </div>
+        </form>
         <form
           className="field"
           onSubmit={async (e) => {
@@ -206,6 +250,16 @@ export function Settings({
             <code>{data.host_id}</code>
           </div>
           <CopyButton name="host ID" value={data.host_id} />
+        </div>
+        <div className="line">
+          <div className="grow">
+            <strong>Logs</strong>
+            <p>The last seven days, on this device.</p>
+          </div>
+          <button onClick={openLogs}>
+            <FolderOpen size={13} />
+            Open logs
+          </button>
         </div>
       </div>
       <h2 className="section">Software</h2>
@@ -240,6 +294,7 @@ export function Usage({ data }: { data: DashboardSnapshot }) {
           Input: total.input_tokens,
           Output: total.output_tokens,
           Reasoning: total.reasoning_tokens,
+          Errors: total.errors,
           "Rate limits": total.rate_limit_hits,
           "No usage data": total.missing_usage,
         }).map(([key, n]) => (

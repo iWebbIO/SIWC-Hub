@@ -30,6 +30,20 @@ export function Dialog({
         event.preventDefault();
         if (!locked) onClose();
       }}
+      // Handling Escape here keeps the browser from closing the dialog itself:
+      // it honours a prevented cancel only once.
+      onKeyDown={(event) => {
+        if (event.key !== "Escape") return;
+        event.preventDefault();
+        if (!locked && !event.repeat) onClose();
+      }}
+      // If it closes natively anyway, React still shows it: put it back.
+      onClose={() => {
+        const el = ref.current;
+        if (!el?.isConnected || el.open) return;
+        el.showModal();
+        if (!locked) onClose();
+      }}
     >
       <div className="modal-head">
         <h2>{title}</h2>

@@ -8,6 +8,7 @@ import {
   type PublicAccount,
   type RunCommand,
 } from "../types";
+import { availabilityOf, clockTime, timeLeft } from "../time";
 
 const health = {
   ready: "Ready",
@@ -86,7 +87,7 @@ export function Accounts({
         {add}
       </div>
     );
-  const ready = data.accounts.filter((a) => a.health === "ready" && a.plan_usage_enabled).length;
+  const ready = data.accounts.filter((a) => availabilityOf(a) === "ready").length;
   return (
     <>
       <div className="account-summary">
@@ -104,8 +105,34 @@ export function Accounts({
           const name = accountName(a);
           const usage = a.usage.all_time;
           const cache = cacheStats(usage);
+          const state = availabilityOf(a);
+          const until = state === "waiting" ? a.cooldown_until : null;
+          const signedOut = state === "sign_in_required";
+          const limited = state === "waiting" && a.health === "rate_limited";
+          const status =
+            state === "ready"
+              ? "Ready"
+              : signedOut
+                ? "Sign in needed"
+                : state === "waiting"
+                  ? until
+                    ? `Back in ${timeLeft(until)}`
+                    : health[a.health]
+                  : a.health === "not_eligible"
+                    ? "Not eligible"
+                    : "Sign-in only";
           const note =
-            a.health === "no_plan_scope" ? "Reconnect to allow ChatGPT plan usage." : a.last_error;
+            state === "unavailable"
+              ? "Reconnect to allow ChatGPT plan usage."
+              : signedOut
+                ? `Sign in again to use this account.${a.last_error ? ` ${a.last_error}` : ""}`
+                : limited && until
+                  ? `Rate limited. Nothing is sent to this account until ${clockTime(until)}.`
+                  : state === "waiting"
+                    ? `${a.last_error ?? health[a.health]}${until ? ` Used again at ${clockTime(until)}.` : ""}`
+                    : a.availability === "waiting"
+                      ? null
+                      : a.last_error;
           return (
             <section key={a.id} className="account">
               <button
@@ -123,18 +150,24 @@ export function Accounts({
                     <Pin size={13} aria-label="Preferred account for pinned routing" />
                   )}
                 </span>
-                <span className="health">
-                  <i className={`dot ${a.health === "ready" ? "live" : "warn"}`} />
-                  {health[a.health]}
+                <span className="health" title={state === "waiting" ? health[a.health] : undefined}>
+                  <i className={`dot ${state === "ready" ? "live" : "warn"}`} />
+                  {status}
                 </span>
+                {/* Reconnect takes these two columns when the account is signed out. */}
                 <span title={`${a.usage.window_5h.requests} requests`}>
-                  {compact(a.usage.window_5h.total_tokens)}
+                  {!signedOut && compact(a.usage.window_5h.total_tokens)}
                 </span>
                 <span title={`${a.usage.window_7d.requests} requests`}>
-                  {compact(a.usage.window_7d.total_tokens)}
+                  {!signedOut && compact(a.usage.window_7d.total_tokens)}
                 </span>
                 <ChevronDown className="chevron" size={15} />
               </button>
+              {signedOut && (
+                <button className="reconnect" disabled={busy} onClick={() => signIn(a)}>
+                  Reconnect
+                </button>
+              )}
               <div className="disclosure" aria-hidden={!open}>
                 <div>
                   <div className="details">
@@ -169,7 +202,8 @@ export function Accounts({
                       )}
                       <button
                         tabIndex={open ? 0 : -1}
-                        disabled={busy}
+                        disabled={busy || limited}
+                        title={limited ? "Nothing is sent while rate limited" : undefined}
                         onClick={() => run("refresh_account_models", { accountId: a.id })}
                       >
                         <RefreshCw />

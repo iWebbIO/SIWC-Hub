@@ -1,5 +1,6 @@
 use super::*;
 use std::collections::HashSet;
+use uuid::Uuid;
 
 /// Stream text as it arrives. Function arguments can be interleaved across
 /// parallel calls, so publish each complete tool block at output_item.done.
@@ -19,6 +20,7 @@ pub(super) struct Output {
     blocks: Vec<Value>,
     buffer: String,
     invalid_call: bool,
+    pub legacy_functions: bool,
 }
 
 impl Output {
@@ -41,6 +43,7 @@ impl Output {
             blocks: vec![],
             buffer: String::new(),
             invalid_call: false,
+            legacy_functions: false,
         }
     }
     pub fn take(&mut self) -> bytes::Bytes {
@@ -160,7 +163,9 @@ impl Output {
                     self.index += 1;
                 } else {
                     let mut call = json!({"id":id,"type":"function","function":{"name":name,"arguments":args}});
-                    if self.stream {
+                    if self.stream && self.legacy_functions {
+                        self.delta(json!({"function_call":{"name":name,"arguments":args}}));
+                    } else if self.stream {
                         call["index"] = json!(tool_index);
                         self.delta(json!({"tool_calls":[call]}));
                     } else {
@@ -234,6 +239,8 @@ impl Output {
         } else {
             let reason = if incomplete {
                 "length"
+            } else if !self.calls.is_empty() && self.legacy_functions {
+                "function_call"
             } else if !self.calls.is_empty() {
                 "tool_calls"
             } else {
@@ -252,7 +259,11 @@ impl Output {
                         msg["content"] = Value::Null;
                     }
                     self.blocks.retain(|b| b["type"] == "function");
-                    msg["tool_calls"] = Value::Array(std::mem::take(&mut self.blocks));
+                    if self.legacy_functions {
+                        msg["function_call"] = self.blocks[0]["function"].take();
+                    } else {
+                        msg["tool_calls"] = Value::Array(std::mem::take(&mut self.blocks));
+                    }
                 }
                 return Json(json!({"id":self.id,"object":"chat.completion","created":self.created,"model":self.model,
                     "choices":[{"index":0,"message":msg,"finish_reason":reason}],"usage":usage})).into_response();

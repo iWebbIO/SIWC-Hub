@@ -58,7 +58,7 @@ h1 { font-size: 19px; letter-spacing: -.55px; }
 h2 { font-size: 17px; letter-spacing: -.35px; }
 h3 { font-size: 15px; }
 p, small, .footnote, .account-summary { color: var(--muted); font-size: 12px; }
-p, code, pre, .error, .update-notes { overflow-wrap: anywhere; user-select: text; }
+p, code, pre, .update-notes { overflow-wrap: anywhere; user-select: text; }
 code, pre { font: 12px/1.55 "SFMono-Regular", Consolas, monospace; }
 svg, i { flex-shrink: 0; }
 svg.lucide { stroke-width: 1.8; }
@@ -131,7 +131,7 @@ nav button[aria-current], nav button[aria-current]:hover:enabled { background: v
 main { min-height: 0; position: relative; display: flex; flex-direction: column; }
 header { padding: 0 var(--pad); border-bottom: 1px solid var(--line); }
 .tools { margin-left: auto; display: flex; align-items: center; gap: 8px; }
-.pane { flex: 1; min-height: 0; overflow: auto; padding: 24px var(--pad); }
+.pane { flex: 1; min-height: 0; overflow: auto; padding: 24px var(--pad); scrollbar-gutter: stable; }
 .pane > :first-child { margin-top: 0; }
 .center, .login { display: flex; flex-direction: column; align-items: center; text-align: center; justify-content: center; }
 .center { min-height: 100%; padding-bottom: clamp(0px, 6vh, 48px); }
@@ -139,12 +139,20 @@ header { padding: 0 var(--pad); border-bottom: 1px solid var(--line); }
 .center h2 { font-size: 18px; }
 .center p { margin: 6px 0 20px; font-size: 13px; }
 .center .primary { padding: 7px 16px; min-height: 35px; font-size: 13px; }
-.error {
-  display: flex; align-items: center; gap: 10px; color: var(--danger); background: var(--surface);
-  font-size: 12px; border: 1px solid var(--stroke); padding: 6px 8px 6px 14px; border-radius: 8px;
+/* Notices: stacked over the bottom of the pane, never in its flow. */
+.dock {
+  position: absolute; bottom: 10px; left: calc(var(--pad) - 6px); right: calc(var(--pad) - 6px);
+  display: flex; flex-direction: column; gap: 8px; max-height: 50%; overflow: auto; padding: 6px;
 }
-main > .error { position: absolute; bottom: 16px; left: var(--pad); right: var(--pad); box-shadow: 0 6px 24px #0002; animation: reveal .2s ease-out; }
-.error span { max-height: 25vh; overflow: auto; flex: 1; }
+.dock:empty { visibility: hidden; padding: 0; }
+.notice {
+  flex: none; display: flex; align-items: center; gap: 10px; min-height: 46px; background: var(--surface);
+  font-size: 12px; border: 1px solid var(--stroke); padding: 6px 8px 6px 14px; border-radius: 8px;
+  box-shadow: 0 4px 16px #0002; animation: reveal .2s ease-out;
+}
+.notice span { flex: 1; min-width: 0; overflow-wrap: anywhere; user-select: text; }
+.notice.problem { color: var(--danger); }
+.notice.caution { border-color: var(--warning); color: var(--warning); }
 
 /* Account list */
 .account-summary { margin: 0 0 10px; }
@@ -164,6 +172,9 @@ main > .error { position: absolute; bottom: 16px; left: var(--pad); right: var(-
 .headings { font-size: 11.5px; color: var(--muted); padding-block: 10px; }
 button.account-grid { background: transparent; border: none; border-radius: 0; }
 .account:last-child button.account-grid { border-radius: 0 0 9px 9px; }
+.account { position: relative; }
+/* Over the two token columns of a signed-out row; the row is 62px tall. */
+.reconnect { position: absolute; top: 15px; right: 43px; width: 170px; font-size: 12px; }
 .identity, .health { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .identity svg { color: var(--accent); }
 .identity small { font-weight: 400; }
@@ -211,7 +222,7 @@ button[role=switch]:hover:enabled { background: transparent; color: var(--fg); }
 .updates-controls > :first-child { width: 145px; }
 .usage-top, .snippet-controls { justify-content: space-between; }
 .usage-top h2 { font-size: 30px; font-weight: 550; letter-spacing: -1px; }
-.metrics { display: grid; grid-template-columns: repeat(3, 1fr); margin: 20px 0 12px; padding: 17px 0; border-block: 1px solid var(--line); gap: 14px; }
+.metrics { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); margin: 20px 0 12px; padding: 17px 0; border-block: 1px solid var(--line); gap: 14px; }
 .cache-note { color: var(--muted); font-size: 12px; margin-bottom: 24px; }
 dt, .usage-row span { color: var(--muted); font-size: 12px; }
 dd { font-size: 16px; font-weight: 550; margin-top: 5px; }
@@ -252,6 +263,7 @@ pre { height: min(300px, 46vh); }
 .snippet-controls .segmented button { padding-inline: 8px; }
 .snippet-note { min-height: 38px; }
 .update-notes { max-height: 26vh; font-size: 12px; }
+.modal-body .update-warning { min-height: 38px; color: var(--warning); }
 .update-progress-wrap { display: flex; align-items: center; gap: 10px; font-size: 12px; color: var(--secondary); }
 progress { flex: 1; height: 6px; }
 .spin { animation: spin 1s linear infinite; }
@@ -263,6 +275,7 @@ progress { flex: 1; height: 6px; }
   .btn-update-badge { font-size: 11.5px; gap: 6px; padding: 0 8px; }
   .account-grid { grid-template-columns: minmax(0, 1fr) 100px 60px 60px 15px; padding-inline: 11px; gap: 7px; }
   .identity { gap: 7px; }
+  .reconnect { right: 33px; width: 127px; }
   .updates-row { flex-direction: column; }
   .updates-text { width: 100%; }
   .updates-controls { width: 100%; justify-content: space-between; }

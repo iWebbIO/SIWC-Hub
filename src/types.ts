@@ -53,6 +53,14 @@ export interface PublicAccount {
   is_active: boolean;
   usage: AccountUsageSummary;
   updated_at: string;
+  availability: Availability;
+}
+
+export type Availability = "ready" | "waiting" | "sign_in_required" | "unavailable";
+
+export interface PoolStatus {
+  status: "ready" | "limited" | "unavailable" | "empty";
+  retry_at: string | null;
 }
 
 export interface DashboardSnapshot {
@@ -69,6 +77,13 @@ export interface DashboardSnapshot {
   total_usage_5h: WindowUsage;
   total_usage_7d: WindowUsage;
   usage_settings_url: string;
+  proxy_port: number;
+  proxy_error: string | null;
+  storage_error: string | null;
+  notice: string | null;
+  active_requests: number;
+  run_in_background: boolean;
+  pool: PoolStatus;
 }
 
 export type RunCommand = (command: string, args?: Record<string, unknown>) => Promise<boolean>;

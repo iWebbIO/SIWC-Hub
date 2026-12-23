@@ -5,9 +5,10 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use chrono::{DateTime, Duration, Utc};
 use rand::RngCore;
+use serde::de::IgnoredAny;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
@@ -30,13 +31,98 @@ impl Store {
         Self { base_dir }
     }
 
+    /// The data directory: `SIWC_HUB_DATA_DIR` for an isolated run, otherwise
+    /// the per-user configuration folder.
+    pub fn default_dir() -> PathBuf {
+        std::env::var_os("SIWC_HUB_DATA_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                dirs::config_dir()
+                    .unwrap_or_else(|| PathBuf::from("."))
+                    .join("siwc-hub")
+            })
+    }
+
     pub fn open_default() -> Result<Self, StorageError> {
-        let base_dir = dirs::config_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("siwc-hub");
+        let base_dir = Self::default_dir();
         fs::create_dir_all(&base_dir)?;
         set_dir_permissions(&base_dir);
-        Ok(Self { base_dir })
+        let store = Self { base_dir };
+        Ok(store)
+    }
+
+    #[cfg(test)]
+    pub fn dir(&self) -> &Path {
+        &self.base_dir
+    }
+
+    /// Two processes rotating the same refresh tokens would disconnect every
+    /// account, so only one may own this directory. Held until exit; this also
+    /// covers the stable and nightly builds, which share it.
+    pub fn lock(&self) -> std::io::Result<fs::File> {
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.base_dir.join("instance.lock"))?;
+        match file.try_lock() {
+            Ok(()) => Ok(file),
+            Err(fs::TryLockError::WouldBlock) => Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "another SIWC Hub is already using these accounts",
+            )),
+            Err(fs::TryLockError::Error(e)) => Err(e),
+        }
+    }
+
+    /// Interrupted writes leave copies of the tokens behind. Call only while
+    /// holding the lock.
+    pub fn remove_stale_temp_files(&self) {
+        let Ok(entries) = fs::read_dir(&self.base_dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name.to_string_lossy().contains(".tmp.") {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+
+    /// Read a JSON file. A damaged one is set aside, never overwritten, and the
+    /// previous good copy is used. `None` means there was never a file.
+    fn read_json<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &Path,
+    ) -> Result<Option<T>, StorageError> {
+        let backup = path.with_extension("bak");
+        let parse =
+            |p: &Path| -> Result<T, StorageError> { Ok(serde_json::from_slice(&fs::read(p)?)?) };
+        if !path.exists() {
+            return if backup.exists() {
+                parse(&backup).map(Some)
+            } else {
+                Ok(None)
+            };
+        }
+        match parse(path) {
+            Ok(value) => Ok(Some(value)),
+            Err(StorageError::Json(error)) => {
+                let aside = path.with_extension(format!("corrupt.{}", Uuid::new_v4()));
+                fs::rename(path, &aside)?;
+                tracing::error!(
+                    "{} was unreadable ({error}); kept as {}",
+                    path.display(),
+                    aside.display()
+                );
+                match parse(&backup) {
+                    Ok(value) => Ok(Some(value)),
+                    Err(_) => Ok(None),
+                }
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn config_path(&self) -> PathBuf {
@@ -52,12 +138,8 @@ impl Store {
     }
 
     pub fn load_or_init_config(&self) -> Result<AppConfig, StorageError> {
-        let path = self.config_path();
-        if path.exists() {
-            let raw = fs::read_to_string(&path)?;
-            if let Ok(cfg) = serde_json::from_str::<AppConfig>(&raw) {
-                return Ok(cfg);
-            }
+        if let Some(cfg) = self.read_json::<AppConfig>(&self.config_path())? {
+            return Ok(cfg);
         }
 
         // Generate one stable ext_agent_host_id per installation and a local proxy key.
@@ -73,6 +155,7 @@ impl Store {
             routing_strategy: RoutingStrategy::RoundRobin,
             auto_failover: true,
             active_account_id: None,
+            run_in_background: true,
         };
         self.save_config(&cfg)?;
         Ok(cfg)
@@ -84,12 +167,7 @@ impl Store {
     }
 
     pub fn load_accounts(&self) -> Result<Vec<AccountProfile>, StorageError> {
-        let path = self.accounts_path();
-        if !path.exists() {
-            return Ok(Vec::new());
-        }
-        let raw = fs::read_to_string(path)?;
-        Ok(serde_json::from_str(&raw)?)
+        Ok(self.read_json(&self.accounts_path())?.unwrap_or_default())
     }
 
     pub fn save_accounts(&self, accounts: &[AccountProfile]) -> Result<(), StorageError> {
@@ -97,11 +175,29 @@ impl Store {
         atomic_write_private(&self.accounts_path(), &bytes)
     }
 
+    pub fn discard_account_backup(&self) {
+        let _ = fs::remove_file(self.accounts_path().with_extension("bak"));
+    }
+
     pub fn append_usage(&self, event: &UsageEvent) -> Result<(), StorageError> {
         let path = self.usage_path();
-        let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .read(true)
+            .open(&path)?;
         set_file_permissions(&path);
-        let mut line = serde_json::to_vec(event)?;
+        let mut line = Vec::new();
+        // A write cut short by a crash must not swallow the next event too.
+        if file.seek(SeekFrom::End(0))? > 0 {
+            file.seek(SeekFrom::End(-1))?;
+            let mut last = [0u8];
+            file.read_exact(&mut last)?;
+            if last != *b"\n" {
+                line.push(b'\n');
+            }
+        }
+        line.append(&mut serde_json::to_vec(event)?);
         line.push(b'\n');
         file.write_all(&line)?;
         Ok(())
@@ -130,12 +226,9 @@ impl Store {
         let file = fs::File::open(path)?;
         let reader = BufReader::new(file);
         let now = Utc::now();
-        for line in reader.lines() {
-            let line = line?;
-            if line.trim().is_empty() {
-                continue;
-            }
-            let Ok(ev) = serde_json::from_str::<UsageEvent>(&line) else {
+        for line in reader.split(b'\n') {
+            // Damaged lines, blank or binary, cost only themselves.
+            let Ok(ev) = serde_json::from_slice::<UsageEvent>(&line?) else {
                 continue;
             };
             ledger.record(ev, now);
@@ -238,15 +331,40 @@ impl UsageLedger {
 
 fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<(), StorageError> {
     let tmp = path.with_extension(format!("tmp.{}", Uuid::new_v4()));
-    {
+    let written = (|| {
         let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
         set_file_permissions(&tmp);
         f.write_all(bytes)?;
         f.sync_all()?;
+        drop(f);
+        // Keep the last good copy for recovery from a damaged file.
+        if fs::read(path).is_ok_and(|old| serde_json::from_slice::<IgnoredAny>(&old).is_ok()) {
+            fs::copy(path, path.with_extension("bak"))?;
+        }
+        replace(&tmp, path)
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
     }
-    fs::rename(&tmp, path)?;
+    written?;
     set_file_permissions(path);
     Ok(())
+}
+
+/// Windows refuses to replace a file that a scanner or indexer has open for a
+/// moment, so try again briefly before reporting failure.
+fn replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut wait = 10;
+    loop {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) if wait > 320 => return Err(e),
+            Err(_) => {
+                std::thread::sleep(std::time::Duration::from_millis(wait));
+                wait *= 2;
+            }
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -332,5 +450,62 @@ mod tests {
         assert_eq!(saved["proxy_api_key"], "old-key");
         assert_eq!(saved["ext_agent_host_id"], "old-host");
         assert_eq!(saved["active_account_id"], "a");
+    }
+
+    fn temp() -> Store {
+        Store::isolated(std::env::temp_dir().join(format!("siwc-store-{}", Uuid::new_v4())))
+    }
+
+    #[test]
+    fn a_damaged_file_is_set_aside_and_the_last_good_copy_used() {
+        let store = temp();
+        let mut cfg = store.load_or_init_config().unwrap();
+        let key = cfg.proxy_api_key.clone();
+        cfg.proxy_port = 9000;
+        store.save_config(&cfg).unwrap();
+        fs::write(store.config_path(), b"{ torn").unwrap();
+        assert_eq!(store.load_or_init_config().unwrap().proxy_api_key, key);
+        let kept = fs::read_dir(store.dir())
+            .unwrap()
+            .flatten()
+            .any(|f| f.file_name().to_string_lossy().contains("corrupt"));
+        assert!(kept);
+        fs::write(store.accounts_path(), b"nonsense").unwrap();
+        assert!(store.load_accounts().unwrap().is_empty());
+        let _ = fs::remove_dir_all(store.dir());
+    }
+
+    #[test]
+    fn one_owner_per_directory_and_leftovers_are_cleared() {
+        let store = temp();
+        let held = store.lock().unwrap();
+        assert!(store.lock().is_err());
+        drop(held);
+        assert!(store.lock().is_ok());
+        let leftover = store.dir().join("accounts.tmp.abc");
+        fs::write(&leftover, b"secret").unwrap();
+        store.remove_stale_temp_files();
+        assert!(!leftover.exists());
+        let _ = fs::remove_dir_all(store.dir());
+    }
+
+    #[test]
+    fn a_torn_journal_line_loses_only_itself() {
+        let store = temp();
+        let event: UsageEvent = serde_json::from_value(serde_json::json!({
+            "timestamp":Utc::now(),"model":"m","account_id":"a","endpoint":"e","input_tokens":1,
+            "output_tokens":1,"total_tokens":2,"cached_tokens":0,"reasoning_tokens":0,"status_code":200
+        }))
+        .unwrap();
+        store.append_usage(&event).unwrap();
+        let mut file = OpenOptions::new()
+            .append(true)
+            .open(store.usage_path())
+            .unwrap();
+        file.write_all(b"{\"torn\xff").unwrap();
+        store.append_usage(&event).unwrap();
+        let mut ledger = store.load_usage().unwrap();
+        assert_eq!(ledger.summaries(Utc::now())["a"].all_time.requests, 2);
+        let _ = fs::remove_dir_all(store.dir());
     }
 }

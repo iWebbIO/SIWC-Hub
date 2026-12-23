@@ -140,6 +140,8 @@ export async function checkForUpdates(): Promise<void> {
   set({ checking: true, error: null });
   try {
     const found = await invoke<UpdateCheck>("update_check");
+    // An install that began meanwhile keeps the offer it is installing.
+    if (state.installing) return;
     set({
       enabled: found?.enabled !== false,
       available: found?.available ?? null,

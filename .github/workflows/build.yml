@@ -1,25 +1,28 @@
 # Single unified workflow for CI, nightly, and stable releases, with the
 # signed in-app updater feed written into the same release.
 #
-# One build job (matrix over Windows/Linux/macOS) does all the work:
-#   pull_request          -> CI build only, nothing is published
-#   push to main          -> build + publish/update the rolling "nightly"
+# A `test` job (frontend type check/build and `cargo test`) and one build job
+# (matrix over Windows/Linux/macOS) do the work:
+#   pull_request          -> test + CI build, nothing is published
+#   push to main          -> test, build + publish/update the rolling "nightly"
 #                            prerelease (assets replaced on every commit)
-#   push of a v* tag      -> build + publish a stable release for that tag
-#   workflow_dispatch     -> same as the push behaviour for the chosen ref
+#   push of a v* tag      -> test, build + publish a stable release for that tag
+#   workflow_dispatch     -> on main or a v* tag, the same as a push; on any
+#                            other ref, a CI build that publishes nothing
 #
 # A tiny `plan` job decides the channel once (stable tag vs rolling nightly,
-# including the nightly version string) so every OS build and the publish
-# job agree on it. A follow-up `publish` job in the same run attaches all
-# bundles to one release. It only runs for non-PR events and runs once
-# (not per-OS), so there are no parallel release-creation races.
+# including the nightly version string) and whether this run publishes, so
+# every OS build and the publish job agree on it. A follow-up `publish` job in
+# the same run attaches all bundles to one release. It needs the tests and all
+# builds to pass, and runs once (not per-OS), so there are no parallel
+# release-creation races.
 #
 # Updater signing (docs/updating.md): each OS build stages version-free
 # installer copies and, when built with the channel's signing key, their
 # .sig files. The publish job writes latest.json from those signatures and
 # ships it in the release, so the endpoint in tauri.conf.json /
-# tauri.nightly.conf.json always describes the release it sits in. Non-PR
-# builds refuse to run unsigned; PR builds never sign and publish nothing.
+# tauri.nightly.conf.json always describes the release it sits in. Publishing
+# builds refuse to run unsigned; CI-only builds never sign and publish nothing.
 
 name: Build
 
@@ -34,11 +37,11 @@ on:
 permissions:
   contents: read
 
-# One run per ref. Superseded nightly/CI runs are cancelled; stable tag
-# releases are never cancelled mid-publish.
+# One run per ref. Superseded nightly/CI runs are cancelled; runs on a tag
+# (stable releases) are never cancelled mid-publish.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ !(github.event_name == 'push' && github.ref_type == 'tag') }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 jobs:
   # The channel decision, taken once: stable for a vX.Y.Z tag (which must
@@ -53,6 +56,7 @@ jobs:
       version: ${{ steps.plan.outputs.version }}
       tag: ${{ steps.plan.outputs.tag }}
       prerelease: ${{ steps.plan.outputs.prerelease }}
+      publish: ${{ steps.plan.outputs.publish }}
     steps:
       - uses: actions/checkout@v4
 
@@ -62,6 +66,7 @@ jobs:
         env:
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
           base="$(node -p "require('./src-tauri/tauri.conf.json').version")"
@@ -81,13 +86,74 @@ jobs:
             tag=nightly
             prerelease=true
           fi
+          # Only main and release tags publish: a manual run on any other
+          # branch must not replace the nightly.
+          publish=false
+          if [ "$EVENT_NAME" != "pull_request" ] && { [ "$REF_TYPE" = "tag" ] || [ "$REF_NAME" = "main" ]; }; then
+            publish=true
+          fi
           {
+            echo "publish=$publish"
             echo "channel=$channel"
             echo "version=$version"
             echo "tag=$tag"
             echo "prerelease=$prerelease"
           } >> "$GITHUB_OUTPUT"
-          echo "channel=$channel version=$version tag=$tag prerelease=$prerelease"
+          echo "channel=$channel version=$version tag=$tag prerelease=$prerelease publish=$publish"
+
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-22.04]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      # Tauri v2 Linux prerequisites (WebKitGTK 4.1 et al.).
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      # Type check and build. This comes first because the Rust tests compile
+      # tauri::generate_context!, which needs dist/ to exist.
+      - name: Type check and build the frontend
+        run: npm run build
+
+      - name: Run Rust tests
+        working-directory: src-tauri
+        run: cargo test
 
   build:
     name: Build (${{ matrix.os }})
@@ -137,15 +203,15 @@ jobs:
 
       # Identical build for CI, nightly and stable. The channel decides the
       # config (nightly gets its own identifier, feed and version) and the
-      # signing key; with it, Tauri signs the updater artifacts. PR builds
-      # run unsigned. A non-PR build without its key is refused, never
-      # silently published unsigned.
+      # signing key; with it, Tauri signs the updater artifacts. CI-only
+      # builds run unsigned. A publishing build without its key is refused,
+      # never silently published unsigned.
       - name: Build Tauri app
         shell: bash
         env:
           CHANNEL: ${{ needs.plan.outputs.channel }}
           NIGHTLY_VERSION: ${{ needs.plan.outputs.version }}
-          EVENT_NAME: ${{ github.event_name }}
+          PUBLISH: ${{ needs.plan.outputs.publish }}
           STABLE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           STABLE_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           NIGHTLY_KEY: ${{ secrets.NIGHTLY_TAURI_SIGNING_PRIVATE_KEY }}
@@ -153,7 +219,7 @@ jobs:
         run: |
           set -euo pipefail
           sign=false
-          if [ "$EVENT_NAME" != "pull_request" ]; then
+          if [ "$PUBLISH" = "true" ]; then
             sign=true
             if [ "$CHANNEL" = "stable" ]; then
               TAURI_SIGNING_PRIVATE_KEY="$STABLE_KEY"
@@ -222,7 +288,7 @@ jobs:
       # either channel. Only the signed updater file of each platform and
       # its .sig are required; the rest are the manual-download installers.
       - name: Stage release assets
-        if: github.event_name != 'pull_request'
+        if: needs.plan.outputs.publish == 'true'
         shell: bash
         env:
           CHANNEL: ${{ needs.plan.outputs.channel }}
@@ -285,9 +351,9 @@ jobs:
           ls -la staged
 
       # Only hand assets to the publish job when this run will publish;
-      # PR/CI runs just prove the build works.
+      # CI-only runs just prove the build works.
       - name: Upload staged assets
-        if: github.event_name != 'pull_request'
+        if: needs.plan.outputs.publish == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: staged-${{ matrix.os }}
@@ -297,8 +363,8 @@ jobs:
 
   publish:
     name: Publish release
-    needs: [plan, build]
-    if: github.event_name != 'pull_request'
+    needs: [plan, test, build]
+    if: needs.plan.outputs.publish == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write

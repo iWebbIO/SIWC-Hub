@@ -20,6 +20,7 @@ import { Dialog } from "./components/Dialog";
 import { LocalApi, Settings, Usage } from "./components/Panes";
 import { UpdateBadgeButton, UpdateDialog } from "./components/UpdateUI";
 import { startUpdateChecks } from "./updates";
+import { availabilityOf, clockTime, passed, timeLeft, useTick } from "./time";
 
 const sections = {
   Accounts: UsersRound,
@@ -41,19 +42,31 @@ export function App() {
   const [busy, setBusy] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [error, setError] = useState("");
+  const [loadError, setLoadError] = useState("");
+  const [dockHeight, setDockHeight] = useState(0);
+  const dock = useRef<HTMLDivElement>(null);
   const [version, setVersion] = useState<string | null>(null);
   const [theme, setTheme] = useState(() => localStorage.getItem("theme") || "system");
+  // Polls keep running during a slow action. A poll is dropped if a write
+  // finished after it started, so an old account list or proxy key never
+  // comes back, and if a newer poll already answered.
   const sequence = useRef(0);
+  const applied = useRef(0);
+  const writes = useRef(0);
   const writing = useRef(false);
 
   const refresh = useCallback(async () => {
-    if (writing.current) return;
     const id = ++sequence.current;
+    const before = writes.current;
+    const current = () => before === writes.current && id > applied.current;
     try {
       const snapshot = await invoke<DashboardSnapshot>("get_dashboard");
-      if (id === sequence.current) setData(snapshot);
+      if (!current()) return;
+      applied.current = id;
+      setData(snapshot);
+      setLoadError("");
     } catch (e) {
-      if (id === sequence.current) setError(String(e));
+      if (current()) setLoadError(String(e));
     }
   }, []);
 
@@ -95,21 +108,22 @@ export function App() {
     return () => window.removeEventListener("keydown", navigate);
   }, [panel]);
 
-  // Ignore a poll that started before a write. Never let it put an old
-  // account list or an old proxy key back on screen.
   const run: RunCommand = async (command, args) => {
     if (writing.current) return false;
     writing.current = true;
-    sequence.current++;
     setBusy(true);
     setError("");
     try {
-      setData(await invoke<DashboardSnapshot>(command, args));
+      const snapshot = await invoke<DashboardSnapshot>(command, args);
+      setData(snapshot);
+      setError("");
+      setLoadError("");
       return true;
     } catch (e) {
       setError(String(e));
       return false;
     } finally {
+      writes.current++;
       writing.current = false;
       setBusy(false);
     }
@@ -117,6 +131,7 @@ export function App() {
 
   const signIn = async (account?: PublicAccount) => {
     if (writing.current) return;
+    setError("");
     const requestId = crypto.getRandomValues(new Uint32Array(4)).join("-");
     setPanel({ kind: "login", requestId, account });
     await run("sign_in", {
@@ -141,22 +156,23 @@ export function App() {
     }
   };
 
-  const close = () => setPanel(null);
-  const updates = () => setPanel({ kind: "update" });
-  const openUsage = () => invoke("open_usage_settings").catch((e) => setError(String(e)));
+  const close = useCallback(() => setPanel(null), []);
+  // A dialog starts clean rather than showing the last action's error.
+  const open = (next: Panel) => {
+    setError("");
+    setPanel(next);
+  };
+  const updates = () => open({ kind: "update" });
+  const external = (command: string) =>
+    invoke(command)
+      .then(() => setError(""))
+      .catch((e) => setError(String(e)));
+  const openUsage = () => external("open_usage_settings");
   const add = (
     <button className="primary" disabled={busy} onClick={() => signIn()}>
       <Plus size={16} />
       Add account
     </button>
-  );
-  const alert = error && (
-    <div className="error" role="alert">
-      <span>{error}</span>
-      <button className="icon" onClick={() => setError("")} aria-label="Dismiss">
-        <X size={15} />
-      </button>
-    </div>
   );
   const endpoint = data?.proxy_base_url.replace(/^https?:\/\//, "").replace(/\/v1$/, "");
   const hasMetrics =
@@ -164,6 +180,22 @@ export function App() {
     (data.total_usage_5h.requests > 0 ||
       data.total_usage_7d.requests > 0 ||
       data.accounts.some((a) => a.usage.all_time.requests > 0));
+
+  useTick(!!data?.accounts.some((a) => a.availability === "waiting") || !!data?.pool.retry_at);
+  const retryAt = data?.pool.retry_at ?? null;
+  // Once the wait runs out the pool is usable again, ahead of the next poll.
+  const blocked =
+    data && !passed(retryAt) && (data.pool.status === "limited" || data.pool.status === "unavailable")
+      ? data.pool.status
+      : null;
+  const signInNeeded = !!data?.accounts.some((a) => availabilityOf(a) === "sign_in_required");
+
+  useLayoutEffect(() => {
+    const el = dock.current!;
+    const observer = new ResizeObserver(() => setDockHeight(el.offsetHeight));
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
 
   const feedback = <div className="feedback">{error && <div role="alert">{error}</div>}</div>;
   return (
@@ -195,10 +227,26 @@ export function App() {
         </nav>
         <UpdateBadgeButton onOpen={updates} />
         <button className="status" onClick={() => setPage("Local API")} title="View local API">
-          <i className={data?.proxy_running ? "dot live" : "dot"} />
+          <i
+            className={`dot ${
+              blocked || data?.proxy_error ? "warn" : data?.proxy_running ? "live" : ""
+            }`}
+          />
           <span>
-            {!data ? "Starting…" : data.proxy_running ? "API running" : "API stopped"}
-            <small>{endpoint || "—"}</small>
+            {!data
+              ? "Starting…"
+              : !data.proxy_running
+                ? "API stopped"
+                : blocked === "limited"
+                  ? "Rate limited"
+                  : blocked
+                    ? "No account ready"
+                    : "API running"}
+            <small>
+              {data?.proxy_running && blocked && retryAt
+                ? `back in ${timeLeft(retryAt)}`
+                : endpoint || "—"}
+            </small>
           </span>
         </button>
       </aside>
@@ -212,7 +260,7 @@ export function App() {
               <>
                 <button
                   disabled={busy || !hasMetrics}
-                  onClick={() => setPanel({ kind: "clear" })}
+                  onClick={() => open({ kind: "clear" })}
                   title={hasMetrics ? "Delete all local usage metrics" : "No local metrics to clear"}
                 >
                   <Trash2 size={14} />
@@ -225,7 +273,7 @@ export function App() {
               </>
             )}
             {page === "Local API" && (
-              <button disabled={!data} onClick={() => setPanel({ kind: "connect" })}>
+              <button disabled={!data} onClick={() => open({ kind: "connect" })}>
                 <CodeXml size={16} />
                 Connect
               </button>
@@ -235,7 +283,11 @@ export function App() {
         <div className="pane" key={page}>
           {!data ? (
             <div className="center">
-              {error ? <button onClick={refresh}>Retry</button> : <LoaderCircle className="spin" />}
+              {loadError ? (
+                <button onClick={refresh}>Retry</button>
+              ) : (
+                <LoaderCircle className="spin" />
+              )}
             </div>
           ) : page === "Accounts" ? (
             <Accounts
@@ -244,8 +296,8 @@ export function App() {
               add={add}
               run={run}
               signIn={signIn}
-              rename={(account) => setPanel({ kind: "rename", account })}
-              remove={(account) => setPanel({ kind: "remove", account })}
+              rename={(account) => open({ kind: "rename", account })}
+              remove={(account) => open({ kind: "remove", account })}
               openUsage={openUsage}
             />
           ) : page === "Usage" ? (
@@ -255,7 +307,7 @@ export function App() {
               data={data}
               run={run}
               busy={busy}
-              rotate={() => setPanel({ kind: "rotate" })}
+              rotate={() => open({ kind: "rotate" })}
             />
           ) : (
             <Settings
@@ -266,10 +318,73 @@ export function App() {
               updates={updates}
               run={run}
               busy={busy}
+              openLogs={() => external("open_logs")}
             />
           )}
+          {/* Room to scroll the last rows clear of the notices below. */}
+          {dockHeight > 0 && <div style={{ height: dockHeight }} />}
         </div>
-        {!panel && alert}
+        {/* Notices float over the pane so arriving late they move nothing. */}
+        <div className="dock" ref={dock}>
+          {!panel && (error || loadError) && (
+            <div className="notice problem" role="alert">
+              <span>{error || loadError}</span>
+              <button
+                className="icon"
+                onClick={() => {
+                  setError("");
+                  setLoadError("");
+                }}
+                aria-label="Dismiss"
+              >
+                <X size={15} />
+              </button>
+            </div>
+          )}
+          {blocked && (
+            <div className="notice caution" role="status">
+              <span>
+                {blocked === "limited"
+                  ? "No account is ready: rate limited."
+                  : "No account can take requests."}{" "}
+                {retryAt
+                  ? `Back in ${timeLeft(retryAt)}, at ${clockTime(retryAt)}.`
+                  : signInNeeded
+                    ? "Reconnect an account."
+                    : "Check your accounts."}
+              </span>
+              {!retryAt && page !== "Accounts" && (
+                <button onClick={() => setPage("Accounts")}>Accounts</button>
+              )}
+            </div>
+          )}
+          {data?.proxy_error && (
+            <div className="notice problem" role="status">
+              <span>{data.proxy_error}</span>
+              {page !== "Settings" && (
+                <button onClick={() => setPage("Settings")}>Change port</button>
+              )}
+            </div>
+          )}
+          {data?.storage_error && (
+            <div className="notice problem" role="status">
+              <span>{data.storage_error}</span>
+            </div>
+          )}
+          {data?.notice && (
+            <div className="notice" role="status">
+              <span>{data.notice}</span>
+              <button
+                className="icon"
+                disabled={busy}
+                onClick={() => run("dismiss_notice")}
+                aria-label="Dismiss notice"
+              >
+                <X size={15} />
+              </button>
+            </div>
+          )}
+        </div>
       </main>
 
       {panel?.kind === "login" && (
@@ -372,7 +487,9 @@ export function App() {
           </div>
         </Dialog>
       )}
-      {panel?.kind === "update" && <UpdateDialog onClose={close} />}
+      {panel?.kind === "update" && (
+        <UpdateDialog onClose={close} activeRequests={data?.active_requests ?? 0} />
+      )}
       {panel?.kind === "connect" && data && (
         <ConnectModal
           baseUrl={data.proxy_base_url}

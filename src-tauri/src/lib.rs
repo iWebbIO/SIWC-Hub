@@ -6,17 +6,30 @@ mod storage;
 mod updates;
 
 use crate::models::{DashboardSnapshot, RoutingStrategy, CHATGPT_USAGE_SETTINGS_URL};
-use crate::siwc::{complete_auth_flow, revoke_account, start_auth_flow, AuthFlowRequest};
+use crate::siwc::{complete_auth_flow, start_auth_flow, AuthFlowRequest};
 use crate::state::AppState;
+use crate::storage::Store;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use rand::RngCore;
 use std::sync::Arc;
-use tauri::{AppHandle, State};
+use std::time::Duration;
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Manager, RunEvent, State, WindowEvent};
 use tauri_plugin_opener::OpenerExt;
 
+/// Why the app could not start, shown in the window instead of dying silently.
+struct StartupError(String);
+
 #[tauri::command]
-async fn get_dashboard(state: State<'_, Arc<AppState>>) -> Result<DashboardSnapshot, String> {
+async fn get_dashboard(app: AppHandle) -> Result<DashboardSnapshot, String> {
+    if let Some(error) = app.try_state::<StartupError>() {
+        return Err(error.0.clone());
+    }
+    let state = app
+        .try_state::<Arc<AppState>>()
+        .ok_or("SIWC Hub is still starting.")?;
     Ok(state.snapshot().await)
 }
 
@@ -135,30 +148,60 @@ async fn sign_out_account(
     state: State<'_, Arc<AppState>>,
     account_id: String,
 ) -> Result<DashboardSnapshot, String> {
-    let removed = {
-        let mut accounts = state.accounts.write().await;
-        let idx = accounts
-            .iter()
-            .position(|a| a.id == account_id)
-            .ok_or_else(|| "Account not found".to_string())?;
-        let acc = accounts.remove(idx);
-        state
-            .store
-            .save_accounts(&accounts)
-            .map_err(|e| e.to_string())?;
-        acc
-    };
-
-    let mut cfg = state.config.write().await;
-    cfg.account_labels.remove(&account_id);
-    if cfg.active_account_id.as_deref() == Some(account_id.as_str()) {
-        cfg.active_account_id = state.accounts.read().await.first().map(|a| a.id.clone());
-    }
-    let saved = state.store.save_config(&cfg);
-    drop(cfg);
-    revoke_account(&state.http, &removed).await;
-    saved.map_err(|e| e.to_string())?;
+    state.sign_out(&account_id).await?;
     Ok(state.snapshot().await)
+}
+
+#[tauri::command]
+async fn set_proxy_port(
+    state: State<'_, Arc<AppState>>,
+    port: u16,
+) -> Result<DashboardSnapshot, String> {
+    if port < 1024 {
+        return Err("Choose a port from 1024 to 65535.".into());
+    }
+    let mut cfg = state.config.write().await;
+    let mut next = cfg.clone();
+    next.proxy_port = port;
+    state.store.save_config(&next).map_err(|e| e.to_string())?;
+    let changed = cfg.proxy_port != port;
+    *cfg = next;
+    drop(cfg);
+    if changed {
+        state.port_changed.notify_one();
+        // Give the listener a moment so the snapshot reports the new one.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    Ok(state.snapshot().await)
+}
+
+#[tauri::command]
+async fn set_run_in_background(
+    state: State<'_, Arc<AppState>>,
+    enabled: bool,
+) -> Result<DashboardSnapshot, String> {
+    let mut cfg = state.config.write().await;
+    let mut next = cfg.clone();
+    next.run_in_background = enabled;
+    state.store.save_config(&next).map_err(|e| e.to_string())?;
+    *cfg = next;
+    drop(cfg);
+    Ok(state.snapshot().await)
+}
+
+#[tauri::command]
+async fn dismiss_notice(state: State<'_, Arc<AppState>>) -> Result<DashboardSnapshot, String> {
+    *state.notice.lock().unwrap() = None;
+    Ok(state.snapshot().await)
+}
+
+#[tauri::command]
+async fn open_logs(app: AppHandle) -> Result<(), String> {
+    let dir = log_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    app.opener()
+        .open_path(dir.to_string_lossy(), None::<&str>)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -166,6 +209,15 @@ async fn set_active_account(
     state: State<'_, Arc<AppState>>,
     account_id: String,
 ) -> Result<DashboardSnapshot, String> {
+    if !state
+        .accounts
+        .read()
+        .await
+        .iter()
+        .any(|a| a.id == account_id)
+    {
+        return Err("Account not found".into());
+    }
     let mut cfg = state.config.write().await;
     cfg.active_account_id = Some(account_id);
     state.store.save_config(&cfg).map_err(|e| e.to_string())?;
@@ -226,24 +278,129 @@ async fn open_usage_settings(app: AppHandle) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+fn log_dir() -> std::path::PathBuf {
+    Store::default_dir().join("logs")
+}
+
+/// A windowed release build has no console, so keep a week of log files.
+fn start_logging() {
+    let file = tracing_appender::rolling::Builder::new()
+        .rotation(tracing_appender::rolling::Rotation::DAILY)
+        .filename_prefix("siwc-hub")
+        .filename_suffix("log")
+        .max_log_files(7)
+        .build(log_dir());
+    let builder = tracing_subscriber::fmt().with_env_filter("siwc_hub_lib=info,siwc_hub=info");
+    match file {
+        Ok(file) => builder.with_ansi(false).with_writer(file).init(),
+        Err(e) => {
+            builder.init();
+            tracing::warn!("Logging to the console only: {e}");
+        }
+    }
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        tracing::error!("{info}");
+        default_hook(info);
+    }));
+}
+
+fn show_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+/// Set once the tray icon exists; without it a hidden window could not return.
+struct HasTray;
+
+fn create_tray(app: &tauri::App) -> tauri::Result<()> {
+    let open = MenuItem::with_id(app, "open", "Open SIWC Hub", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&open, &quit])?;
+    let mut tray = TrayIconBuilder::with_id("main")
+        .tooltip("SIWC Hub")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "open" => show_window(app),
+            "quit" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_window(tray.app_handle());
+            }
+        });
+    if let Some(icon) = app.default_window_icon() {
+        tray = tray.icon(icon.clone());
+    }
+    tray.build(app)?;
+    app.manage(HasTray);
+    Ok(())
+}
+
+fn start(app: &tauri::App) {
+    match AppState::init() {
+        Ok(state) => {
+            app.manage(state.clone());
+            tauri::async_runtime::spawn(proxy::start_proxy_server(state.clone()));
+            tauri::async_runtime::spawn(async move {
+                let mut tick = tokio::time::interval(Duration::from_secs(30));
+                loop {
+                    tick.tick().await;
+                    state.maintain().await;
+                }
+            });
+        }
+        Err(e) => {
+            tracing::error!("SIWC Hub could not start: {e}");
+            app.manage(StartupError(format!("SIWC Hub could not start: {e}")));
+        }
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tracing_subscriber::fmt()
-        .with_env_filter("siwc_hub=info")
-        .init();
-
-    let app_state = AppState::init().expect("failed to initialize SIWC Hub state");
-    let proxy_state = app_state.clone();
+    start_logging();
 
     tauri::Builder::default()
+        // First, so a second launch only brings the running window forward.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            show_window(app)
+        }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .manage(app_state)
-        .setup(move |_app| {
-            tauri::async_runtime::spawn(async move {
-                proxy::start_proxy_server(proxy_state).await;
-            });
+        .setup(|app| {
+            start(app);
+            if let Err(e) = create_tray(app) {
+                tracing::warn!("No tray icon: {e}");
+            }
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            let WindowEvent::CloseRequested { api, .. } = event else {
+                return;
+            };
+            let app = window.app_handle();
+            let keep = app.try_state::<HasTray>().is_some()
+                && app.try_state::<Arc<AppState>>().is_some_and(|state| {
+                    state
+                        .config
+                        .try_read()
+                        .map_or(true, |cfg| cfg.run_in_background)
+                });
+            if keep {
+                api.prevent_close();
+                let _ = window.hide();
+            }
         })
         .invoke_handler(tauri::generate_handler![
             get_dashboard,
@@ -258,10 +415,22 @@ pub fn run() {
             regenerate_proxy_key,
             clear_usage_metrics,
             open_usage_settings,
+            set_proxy_port,
+            set_run_in_background,
+            dismiss_notice,
+            open_logs,
             updates::update_check,
             updates::update_install,
             updates::update_open_page,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running SIWC Hub");
+        .build(tauri::generate_context!())
+        .expect("error while building SIWC Hub")
+        .run(|_app, _event| {
+            #[cfg(target_os = "macos")]
+            if let RunEvent::Reopen { .. } = _event {
+                show_window(_app);
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _: RunEvent;
+        });
 }

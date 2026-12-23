@@ -66,21 +66,24 @@ installed copies as an update; users reinstall by hand, and the new
 release must be built with a new key pair whose public half replaces the
 one in the config. Back the keys up somewhere safe and offline.
 
-Non-PR builds refuse to run without their channel's key. PR builds run
-unsigned and publish nothing.
+Publishing builds refuse to run without their channel's key. CI-only builds
+(pull requests, and manual runs on a branch other than `main`) run unsigned
+and publish nothing.
 
 ## How a release is assembled
 
 `.github/workflows/build.yml` (the only workflow) does it in one run:
 
-1. `plan` decides the channel and version once.
+1. `plan` decides the channel and version once, and whether the run
+   publishes (only `main` and `v*` tags do). `test` runs the frontend type
+   check and build, then `cargo test`, on Windows and Linux.
 2. Each OS build stages version-free installers beside their `.sig` files
    (`SIWC-Hub-Setup-x64.exe`, `SIWC-Hub-x86_64.AppImage`,
    `SIWC-Hub-aarch64.app.tar.gz`, plus the `.msi`/`.deb`/`.rpm`/pacman/
    `.dmg` manual downloads; nightly Windows builds NSIS only, since the
    MSI bundler rejects prerelease versions). Version-free names keep the feed's URLs
    stable across releases.
-3. `publish` writes `latest.json` from the staged signatures with
+3. `publish` runs only when the tests and every build passed. It writes `latest.json` from the staged signatures with
    `scripts/updater-manifest.mjs` (it refuses a manifest missing any
    platform), clears the previous nightly's assets when the channel is
    nightly (stable tags are immutable), and publishes everything in the

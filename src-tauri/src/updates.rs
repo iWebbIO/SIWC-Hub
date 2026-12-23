@@ -248,8 +248,7 @@ async fn fetch(app: &AppHandle, update: &Update) -> Result<Staged, String> {
         .download(
             move |downloaded, total| {
                 let percent = total.and_then(|t| {
-                    (t > 0)
-                        .then(|| ((downloaded as u64).saturating_mul(100) / t).min(100) as u8)
+                    (t > 0).then(|| ((downloaded as u64).saturating_mul(100) / t).min(100) as u8)
                 });
                 let _ = progress_app.emit(
                     "update-progress",

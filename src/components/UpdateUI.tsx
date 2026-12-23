@@ -1,4 +1,4 @@
-import { useState, useSyncExternalStore } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { CircleArrowUp, CircleCheck, LoaderCircle, Loader2, RotateCw } from "lucide-react";
 import { Dialog } from "./Dialog";
@@ -50,12 +50,22 @@ export function UpdateBadgeButton({ onOpen }: { onOpen: () => void }) {
 // The confirmation: version, release notes, what an install does, and one
 // primary button. Installing waits for this click; the download usually
 // already finished in the background, and its progress shows here when not.
-export function UpdateDialog({ onClose }: { onClose: () => void }) {
+export function UpdateDialog({
+  onClose,
+  activeRequests,
+}: {
+  onClose: () => void;
+  activeRequests: number;
+}) {
   const s = useSyncExternalStore(subscribeUpdates, updateState);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const available = s.available;
+  // A later check can withdraw the offer; don't leave an invisible dialog open.
+  useEffect(() => {
+    if (!available) onClose();
+  }, [available, onClose]);
   if (!available) return null;
 
   const canInstall = available.can_install === true;
@@ -98,6 +108,16 @@ export function UpdateDialog({ onClose }: { onClose: () => void }) {
         <div className="update-notes" aria-label="Release notes">
           {available.notes}
         </div>
+      )}
+
+      {canInstall && (
+        <p className="update-warning" role="status">
+          {!working &&
+            activeRequests > 0 &&
+            `Installing now cuts off ${activeRequests} ${
+              activeRequests === 1 ? "request" : "requests"
+            } in progress.`}
+        </p>
       )}
 
       <div className="feedback">
@@ -143,6 +163,7 @@ export function UpdatesRow({ version, onOpen }: { version: string | null; onOpen
   const s = useSyncExternalStore(subscribeUpdates, updateState);
   const [auto, setAuto] = useState(autoCheck);
   const status = aboutUpdateStatus(s);
+  const canInstall = s.available?.can_install === true;
   const detail =
     status === "installing"
       ? "Installing. The app restarts when it's done."
@@ -151,9 +172,12 @@ export function UpdatesRow({ version, onOpen }: { version: string | null; onOpen
         : status === "unavailable"
           ? "This build can't update itself. Download new versions from the release page on GitHub."
           : status === "available"
-            ? `Version ${s.available?.version} is ready to install.`
+            ? canInstall
+              ? `Version ${s.available?.version} is ready to install.`
+              : `Version ${s.available?.version} is on the release page.`
             : status === "error"
-              ? `${s.error} Click Check now to retry.`
+              ? // The button beside an offer installs it, so don't point at Check now.
+                `${s.error} ${s.available ? "Try again." : "Click Check now to retry."}`
               : s.checkedAt
                 ? "This is the newest version."
                 : auto
@@ -197,7 +221,7 @@ export function UpdatesRow({ version, onOpen }: { version: string | null; onOpen
         ) : s.available ? (
           <button type="button" className="primary" onClick={onOpen} disabled={s.installing}>
             <CircleArrowUp size={15} strokeWidth={1.75} />
-            Install update
+            {canInstall ? "Install update" : "Get update"}
           </button>
         ) : (
           <button

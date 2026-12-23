@@ -1,5 +1,9 @@
 use super::*;
+use crate::models::{AccountHealth, RoutingStrategy};
+use crate::state::{Endpoints, TokenError};
 use crate::storage::Store;
+use axum::http::{HeaderMap, StatusCode};
+use uuid::Uuid;
 
 struct Fixture {
     dir: std::path::PathBuf,
@@ -29,12 +33,20 @@ async fn serve(app: Router) -> (String, tokio::task::JoinHandle<()>) {
 
 async fn fixture(upstream: Router) -> Fixture {
     let dir = std::env::temp_dir().join(format!("siwc-test-{}", Uuid::new_v4()));
-    let state = AppState::from_store(Store::isolated(dir.clone())).unwrap();
+    let (base, up) = serve(upstream).await;
+    let endpoints = Endpoints {
+        responses: format!("{base}/responses"),
+        models: format!("{base}/models"),
+        token: format!("{base}/token"),
+        revoke: format!("{base}/revoke"),
+    };
+    let state = AppState::for_test(Store::isolated(dir.clone()), endpoints).unwrap();
     let now = Utc::now();
     for id in ["a", "b"] {
         let acc = serde_json::from_value(json!({
             "id":id,"client_id":id,"issuer":"test","subject":"test","email":"test@example.org",
-            "id_token":"","access_token":"fixture","token_type":"Bearer",
+            "id_token":"","access_token":format!("fixture-{id}"),"token_type":"Bearer",
+            "refresh_token":format!("refresh-{id}"),
             "expires_at":now+chrono::Duration::hours(1),"scopes":[],"health":"ready",
             "plan_usage_enabled":true,"models":[{"slug":"gpt-test","display_name":"test"}],
             "created_at":now,"updated_at":now
@@ -43,8 +55,7 @@ async fn fixture(upstream: Router) -> Fixture {
         state.accounts.write().await.push(acc);
     }
     let key = state.config.read().await.proxy_api_key.clone();
-    let (base, up) = serve(upstream).await;
-    let (url, local) = serve(router(state.clone(), format!("{base}/responses"))).await;
+    let (url, local) = serve(router(state.clone())).await;
     Fixture {
         dir,
         state,
@@ -177,22 +188,34 @@ async fn incomplete_and_interrupted_streams_have_distinct_accounting() {
 async fn affinity_respects_cooldown_and_failover() {
     let f = fixture(Router::new()).await;
     f.state.config.write().await.cache_affinity = true;
-    let first = f.state.select_candidate_accounts(Some("s")).await;
+    let first = f.state.select_candidate_accounts(Some("s"), None).await;
     assert_eq!(first.len(), 2);
-    assert_eq!(first, f.state.select_candidate_accounts(Some("s")).await);
+    assert_eq!(
+        first,
+        f.state.select_candidate_accounts(Some("s"), None).await
+    );
     f.state
-        .mark_account_health(&first[0], 429, None, None)
+        .refused(&first[0], Refusal::RateLimited, Utc::now(), "limit")
         .await;
     assert_eq!(
-        f.state.select_candidate_accounts(Some("s")).await,
+        f.state.select_candidate_accounts(Some("s"), None).await,
         first[1..]
     );
-    f.state.clear_cooldown_if_ready(&first[0]).await;
+    end_pause(&f, &first[0]).await;
     f.state.config.write().await.auto_failover = false;
     assert_eq!(
-        f.state.select_candidate_accounts(Some("s")).await,
+        f.state.select_candidate_accounts(Some("s"), None).await,
         first[..1]
     );
+}
+
+/// Move an account's pause into the past, as an hour passing would.
+async fn end_pause(f: &Fixture, id: &str) {
+    let mut accounts = f.state.accounts.write().await;
+    let account = accounts.iter_mut().find(|a| a.id == id).unwrap();
+    let past = Some(Utc::now() - chrono::Duration::seconds(1));
+    account.cooldown_until = past;
+    account.limited_until = past;
 }
 
 #[tokio::test]
@@ -291,7 +314,7 @@ async fn failed_response_preserves_usage_and_reports_temporary_outage() {
     assert_eq!(body["error"]["message"], "Try later");
     let w = f.state.snapshot().await.total_usage_5h;
     assert_eq!((w.errors, w.cached_tokens, w.rate_limit_hits), (1, 4000, 0));
-    assert_eq!(f.state.select_candidate_accounts(None).await.len(), 2);
+    assert_eq!(f.state.select_candidate_accounts(None, None).await.len(), 2);
 }
 
 #[tokio::test]
@@ -391,6 +414,337 @@ async fn claude_ephemeral_markers_use_implicit_caching_on_sol() {
         (usage.requests, usage.errors, usage.cached_tokens),
         (2, 0, 8000)
     );
+}
+
+type Hits = Arc<std::sync::Mutex<Vec<String>>>;
+
+/// An upstream that answers by bearer token, recording who was asked.
+fn scripted(
+    hits: Hits,
+    answer: impl Fn(&str) -> (StatusCode, String) + Clone + Send + Sync + 'static,
+) -> Router {
+    Router::new().route(
+        "/responses",
+        post(move |headers: HeaderMap| {
+            let (hits, answer) = (hits.clone(), answer.clone());
+            async move {
+                let token = header(&headers, "authorization")
+                    .unwrap_or_default()
+                    .trim_start_matches("Bearer ")
+                    .to_owned();
+                hits.lock().unwrap().push(token.clone());
+                answer(&token)
+            }
+        }),
+    )
+}
+
+const LIMIT: &str =
+    r#"{"error":{"code":"subscription_sharing_usage_limit_exceeded","message":"Limit"}}"#;
+
+fn completed() -> String {
+    frames(&[json!({"type":"response.completed","response":{
+        "output":[{"type":"message","content":[{"type":"output_text","text":"OK"}]}],"usage":usage()
+    }})])
+}
+
+async fn ask(f: &Fixture, endpoint: &str, stream: bool) -> reqwest::Response {
+    reqwest::Client::new()
+        .post(format!("{}/v1/{endpoint}", f.url))
+        .bearer_auth(&f.key)
+        .json(&json!({"model":"gpt-test","stream":stream,"input":"hi",
+            "messages":[{"role":"user","content":"hi"}]}))
+        .send()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_limited_pool_is_left_alone_for_an_hour_then_used_again() {
+    let hits = Hits::default();
+    let open = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let refilled = open.clone();
+    let f = fixture(scripted(hits.clone(), move |_| {
+        if refilled.load(Ordering::Relaxed) {
+            (StatusCode::OK, completed())
+        } else {
+            (StatusCode::TOO_MANY_REQUESTS, LIMIT.into())
+        }
+    }))
+    .await;
+    for round in 0..4 {
+        let endpoint = ["responses", "chat/completions", "messages", "responses"][round];
+        let r = ask(&f, endpoint, round == 3).await;
+        assert_eq!(r.status(), 429, "{endpoint}");
+        let wait: u64 = r.headers()["retry-after"]
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((3500..=3600).contains(&wait), "{wait}");
+    }
+    // Each account was asked once; nothing was sent after that.
+    assert_eq!(hits.lock().unwrap().len(), 2);
+    let pool = f.state.snapshot().await.pool;
+    assert_eq!(pool.status, "limited");
+    f.state.maintain().await;
+    assert_eq!(hits.lock().unwrap().len(), 2);
+
+    open.store(true, Ordering::Relaxed);
+    assert_eq!(ask(&f, "responses", false).await.status(), 429);
+    end_pause(&f, "a").await;
+    end_pause(&f, "b").await;
+    let snapshot = f.state.snapshot().await;
+    assert_eq!(snapshot.pool.status, "ready");
+    assert!(snapshot
+        .accounts
+        .iter()
+        .all(|a| a.availability == "ready" && a.last_error.is_none()));
+    assert_eq!(ask(&f, "responses", false).await.status(), 200);
+}
+
+#[tokio::test]
+async fn a_limit_inside_a_successful_stream_moves_to_the_next_account() {
+    for (endpoint, stream) in [
+        ("responses", true),
+        ("responses", false),
+        ("chat/completions", true),
+        ("messages", false),
+    ] {
+        let hits = Hits::default();
+        let f = fixture(scripted(hits.clone(), |token| {
+            let body = if token == "fixture-a" {
+                frames(&[
+                    json!({"type":"response.created","response":{}}),
+                    json!({"type":"response.failed","response":{"error":{
+                        "code":"subscription_sharing_usage_limit_exceeded","message":"Limit"}}}),
+                ])
+            } else {
+                completed()
+            };
+            (StatusCode::OK, body)
+        }))
+        .await;
+        f.state.config.write().await.routing_strategy = RoutingStrategy::Pinned;
+        f.state.config.write().await.active_account_id = Some("a".into());
+        let r = ask(&f, endpoint, stream).await;
+        assert_eq!(r.status(), 200, "{endpoint} {stream}");
+        let text = r.text().await.unwrap();
+        assert!(text.contains("OK") && !text.contains("Limit"), "{text}");
+        assert_eq!(*hits.lock().unwrap(), ["fixture-a", "fixture-b"]);
+        assert_eq!(
+            f.state.select_candidate_accounts(None, None).await,
+            ["b"],
+            "{endpoint} {stream}"
+        );
+    }
+}
+
+/// A token endpoint that issues `fresh`, counting the calls.
+fn token_route(calls: Hits, delay_ms: u64) -> Router {
+    Router::new().route(
+        "/token",
+        post(move || {
+            let calls = calls.clone();
+            async move {
+                calls.lock().unwrap().push("refresh".into());
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                json!({"access_token":"fresh","refresh_token":"rotated","expires_in":"3600"})
+                    .to_string()
+            }
+        }),
+    )
+}
+
+#[tokio::test]
+async fn a_refused_session_is_refreshed_and_retried_not_disconnected() {
+    let hits = Hits::default();
+    let refreshes = Hits::default();
+    let f = fixture(
+        scripted(hits.clone(), |token| {
+            if token == "fresh" {
+                (StatusCode::OK, completed())
+            } else {
+                (
+                    StatusCode::UNAUTHORIZED,
+                    r#"{"detail":"Provided authentication token is expired."}"#.into(),
+                )
+            }
+        })
+        .merge(token_route(refreshes.clone(), 50)),
+    )
+    .await;
+    f.state.config.write().await.routing_strategy = RoutingStrategy::Pinned;
+    f.state.config.write().await.active_account_id = Some("a".into());
+    let (one, two) = tokio::join!(ask(&f, "responses", false), ask(&f, "responses", false));
+    assert_eq!(
+        (one.status(), two.status()),
+        (StatusCode::OK, StatusCode::OK)
+    );
+    assert_eq!(refreshes.lock().unwrap().len(), 1);
+    let saved = f.state.store.load_accounts().unwrap();
+    assert_eq!(saved[0].refresh_token.as_deref(), Some("rotated"));
+    assert_eq!(saved[0].health, AccountHealth::Ready);
+}
+
+async fn expire(f: &Fixture, id: &str) {
+    let mut accounts = f.state.accounts.write().await;
+    accounts.iter_mut().find(|a| a.id == id).unwrap().expires_at =
+        Utc::now() - chrono::Duration::seconds(5);
+}
+
+#[tokio::test]
+async fn a_hung_up_client_cannot_lose_a_rotated_refresh_token() {
+    let f = fixture(token_route(Hits::default(), 200)).await;
+    expire(&f, "a").await;
+    let abandoned = tokio::time::timeout(
+        std::time::Duration::from_millis(40),
+        f.state.ensure_fresh_access_token("a"),
+    )
+    .await;
+    assert!(abandoned.is_err());
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let saved = f.state.store.load_accounts().unwrap();
+    assert_eq!(saved[0].refresh_token.as_deref(), Some("rotated"));
+}
+
+#[tokio::test]
+async fn a_refresh_does_not_overwrite_a_newer_sign_in() {
+    let f = fixture(token_route(Hits::default(), 200)).await;
+    expire(&f, "a").await;
+    let state = f.state.clone();
+    let refresh = tokio::spawn(async move { state.ensure_fresh_access_token("a").await });
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    let mut newer = f.state.accounts.read().await[0].clone();
+    newer.access_token = "reconnected".into();
+    newer.refresh_token = Some("reconnected-refresh".into());
+    f.state.upsert_account(newer).await.unwrap();
+    assert_eq!(refresh.await.unwrap().unwrap(), "reconnected");
+    assert_eq!(
+        f.state.accounts.read().await[0].refresh_token.as_deref(),
+        Some("reconnected-refresh")
+    );
+}
+
+#[tokio::test]
+async fn only_a_dead_refresh_token_disconnects_an_account() {
+    let body = Arc::new(std::sync::Mutex::new((
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "<html>oops</html>".to_string(),
+    )));
+    let served = body.clone();
+    let f = fixture(Router::new().route(
+        "/token",
+        post(move || {
+            let reply = served.lock().unwrap().clone();
+            async move { reply }
+        }),
+    ))
+    .await;
+    expire(&f, "a").await;
+    assert_eq!(
+        f.state.ensure_fresh_access_token("a").await,
+        Err(TokenError::Temporary)
+    );
+    assert_eq!(
+        f.state.accounts.read().await[0].health,
+        AccountHealth::RefreshError
+    );
+    assert!(f.state.accounts.read().await[0].refresh_token.is_some());
+    // Once the back-off ends, the next attempt learns the session is dead.
+    end_pause(&f, "a").await;
+    *body.lock().unwrap() = (
+        StatusCode::BAD_REQUEST,
+        r#"{"error":{"code":"refresh_token_expired","message":"Expired"}}"#.into(),
+    );
+    assert_eq!(
+        f.state.ensure_fresh_access_token("a").await,
+        Err(TokenError::SignIn)
+    );
+    assert_eq!(
+        f.state.accounts.read().await[0].health,
+        AccountHealth::Revoked
+    );
+}
+
+#[tokio::test]
+async fn nothing_cuts_a_pause_short_or_slips_past_it() {
+    let f = fixture(Router::new()).await;
+    let early = Utc::now();
+    f.state
+        .refused("a", Refusal::RateLimited, early, "limit")
+        .await;
+    let until = f.state.accounts.read().await[0].limited_until;
+    for refusal in [Refusal::Auth, Refusal::NotEligible] {
+        f.state.refused("a", refusal, Utc::now(), "other").await;
+    }
+    f.state.succeeded("a", Utc::now()).await;
+    let mut reconnected = f.state.accounts.read().await[0].clone();
+    reconnected.health = AccountHealth::Ready;
+    reconnected.limited_until = None;
+    f.state.upsert_account(reconnected).await.unwrap();
+    let account = f.state.accounts.read().await[0].clone();
+    assert_eq!(account.health, AccountHealth::RateLimited);
+    assert_eq!(account.limited_until, until);
+    assert_eq!(f.state.can_send("a").await, Err(true));
+    assert_eq!(f.state.can_send("b").await, Ok(()));
+}
+
+#[tokio::test]
+async fn an_unknown_stream_failure_is_not_resent() {
+    let hits = Hits::default();
+    let f = fixture(scripted(hits.clone(), |_| {
+        let body = frames(&[json!({"type":"response.failed","response":{"error":{
+            "code":"content_policy_violation","message":"No"}}})]);
+        (StatusCode::OK, body)
+    }))
+    .await;
+    assert_eq!(ask(&f, "responses", false).await.status(), 502);
+    assert_eq!(hits.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn web_pages_cannot_reach_the_proxy() {
+    let f = fixture(Router::new()).await;
+    let client = reqwest::Client::new();
+    let get = |header: &'static str, value: &'static str| {
+        client
+            .get(format!("{}/v1/models", f.url))
+            .bearer_auth(&f.key)
+            .header(header, value)
+            .send()
+    };
+    assert_eq!(
+        get("origin", "https://evil.example")
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(
+        get("host", "rebound.example:8787").await.unwrap().status(),
+        403
+    );
+    assert_eq!(
+        get("origin", "http://localhost:3000")
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(get("host", "localhost:8787").await.unwrap().status(), 200);
+    assert_eq!(
+        get("origin", "app://obsidian.md").await.unwrap().status(),
+        200
+    );
+    let missing = client
+        .get(format!("{}/v1/nothing", f.url))
+        .bearer_auth(&f.key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), 404);
+    assert!(missing.json::<Value>().await.unwrap()["error"]["message"].is_string());
 }
 
 fn usage() -> Value {

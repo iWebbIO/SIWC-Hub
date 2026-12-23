@@ -1,7 +1,6 @@
 use crate::models::{
     AccountHealth, AccountProfile, ModelInfo, SIWC_AUTHORIZE_URL, SIWC_DYNAMIC_CLIENT_ID,
-    SIWC_FULL_SCOPES, SIWC_ISSUER, SIWC_JWKS_URL, SIWC_PLAN_SCOPE, SIWC_RESOURCE, SIWC_REVOKE_URL,
-    SIWC_TOKEN_URL,
+    SIWC_FULL_SCOPES, SIWC_ISSUER, SIWC_JWKS_URL, SIWC_PLAN_SCOPE, SIWC_RESOURCE, SIWC_TOKEN_URL,
 };
 use axum::extract::{Query, State};
 use axum::response::Html;
@@ -14,6 +13,7 @@ use jsonwebtoken::{decode, decode_header, jwk::JwkSet, Algorithm, DecodingKey, V
 use rand::RngCore;
 use reqwest::Client;
 use serde::Deserialize;
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -22,6 +22,9 @@ use tokio::net::TcpListener;
 use tokio::sync::{oneshot, Mutex};
 use url::Url;
 use uuid::Uuid;
+
+/// Short, so a stalled token endpoint cannot hold an account's refresh lock.
+const TOKEN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
 #[derive(Debug, thiserror::Error)]
 pub enum SiwcError {
@@ -57,12 +60,6 @@ struct TokenResponse {
     expires_in: Option<i64>,
     scope: Option<String>,
     earliest_refresh_at: Option<i64>,
-}
-
-#[derive(Debug, Deserialize)]
-struct TokenErrorResponse {
-    error: Option<String>,
-    error_description: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -221,12 +218,22 @@ pub async fn start_auth_flow(req: AuthFlowRequest) -> Result<PendingAuthFlow, Si
     })
 }
 
+type Callback = Arc<(String, Mutex<Option<oneshot::Sender<CallbackQuery>>>)>;
+
 async fn handle_callback(
-    State(tx_holder): State<Arc<Mutex<Option<oneshot::Sender<CallbackQuery>>>>>,
+    State(pending): State<Callback>,
     Query(query): Query<CallbackQuery>,
 ) -> Html<String> {
-    let ok = query.error.is_none() && query.code.is_some();
-    if let Some(tx) = tx_holder.lock().await.take() {
+    // Only the reply carrying this attempt's state may finish it; anything else
+    // on the port is ignored so it cannot abort the sign-in.
+    let ours = query.state.as_deref() == Some(pending.0.as_str());
+    let ok = ours && query.error.is_none() && query.code.is_some();
+    let tx = if ours {
+        pending.1.lock().await.take()
+    } else {
+        None
+    };
+    if let Some(tx) = tx {
         let _ = tx.send(query);
     }
     if ok {
@@ -259,7 +266,7 @@ pub async fn complete_auth_flow(
     let (tx, rx) = oneshot::channel::<CallbackQuery>();
     let app = Router::new()
         .route("/auth/callback", get(handle_callback))
-        .with_state(Arc::new(Mutex::new(Some(tx))));
+        .with_state(Arc::new((pending.state.clone(), Mutex::new(Some(tx)))));
     // Keep the socket in this future. Dropping it on cancel, failure, or
     // timeout immediately stops accepting browser callbacks.
     let cb = tokio::select! {
@@ -309,7 +316,12 @@ pub async fn complete_auth_flow(
         ("resource", SIWC_RESOURCE),
     ];
 
-    let resp = http.post(SIWC_TOKEN_URL).form(&form).send().await?;
+    let resp = http
+        .post(SIWC_TOKEN_URL)
+        .timeout(TOKEN_TIMEOUT)
+        .form(&form)
+        .send()
+        .await?;
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
@@ -349,13 +361,19 @@ pub async fn complete_auth_flow(
         .earliest_refresh_at
         .and_then(|ts| DateTime::<Utc>::from_timestamp(ts, 0));
 
-    let models = if plan_usage_enabled {
-        fetch_models(http, &tok.access_token)
+    // A rate-limited account is sent nothing, a model listing included.
+    let paused = pending
+        .existing_profile
+        .as_ref()
+        .is_some_and(|a| a.paused(Utc::now()));
+    let models = if plan_usage_enabled && !paused {
+        fetch_models(http, &format!("{SIWC_RESOURCE}/models"), &tok.access_token)
             .await
             .unwrap_or_default()
     } else {
         Vec::new()
     };
+    let models_fetched_at = (!models.is_empty()).then_some(now);
 
     let health = if plan_usage_enabled {
         AccountHealth::Ready
@@ -400,6 +418,11 @@ pub async fn complete_auth_flow(
             .map(|a| a.created_at)
             .unwrap_or(now),
         updated_at: now,
+        failures: 0,
+        blocked_at: None,
+        limited_until: None,
+        refreshed_at: Some(now),
+        models_fetched_at,
     })
 }
 
@@ -414,7 +437,13 @@ async fn verify_id_token(
         .kid
         .ok_or_else(|| SiwcError::IdToken("ID token missing kid header".to_string()))?;
 
-    let jwks: JwkSet = http.get(SIWC_JWKS_URL).send().await?.json().await?;
+    let jwks: JwkSet = http
+        .get(SIWC_JWKS_URL)
+        .timeout(TOKEN_TIMEOUT)
+        .send()
+        .await?
+        .json()
+        .await?;
     let jwk = jwks
         .find(&kid)
         .ok_or_else(|| SiwcError::IdToken(format!("No matching JWKS key for kid={}", kid)))?;
@@ -435,19 +464,58 @@ async fn verify_id_token(
     Ok(token_data.claims)
 }
 
-/// Refreshes an account's access token and atomically rotates its 30-day refresh token.
+/// Freshly issued credentials. Applying only these leaves an account's health,
+/// models and labels to whoever else changed them meanwhile.
+pub struct Refreshed {
+    pub access_token: String,
+    pub refresh_token: Option<String>,
+    pub id_token: Option<String>,
+    pub scopes: Option<Vec<String>>,
+    pub expires_at: DateTime<Utc>,
+    pub earliest_refresh_at: Option<DateTime<Utc>>,
+}
+
+/// A number that some servers send as a string.
+fn lenient_i64(value: &Value) -> Option<i64> {
+    value
+        .as_i64()
+        .or_else(|| value.as_f64().map(|f| f as i64))
+        .or_else(|| value.as_str()?.parse().ok())
+}
+
+/// The error code and description from a flat OAuth or nested API error body.
+fn oauth_error(body: &str) -> (String, String) {
+    let value: Value = serde_json::from_str(body).unwrap_or_default();
+    let code = value["error"]
+        .as_str()
+        .or_else(|| value["error"]["code"].as_str())
+        .or_else(|| value["code"].as_str())
+        .unwrap_or("refresh_error");
+    let message = value["error_description"]
+        .as_str()
+        .or_else(|| value["error"]["message"].as_str())
+        .map(str::to_owned)
+        .unwrap_or_else(|| body.chars().take(300).collect());
+    (code.to_owned(), message)
+}
+
+/// Exchanges the rotating refresh token. The caller must apply the result even
+/// if its own request goes away: the old token is spent once this succeeds.
 pub async fn refresh_account_tokens(
     http: &Client,
+    token_url: &str,
     account: &AccountProfile,
-) -> Result<AccountProfile, SiwcError> {
-    let refresh_token =
-        account
-            .refresh_token
-            .as_deref()
-            .ok_or_else(|| SiwcError::RefreshFailed {
-                code: "missing_refresh_token".to_string(),
-                message: "No refresh token saved; sign in again".to_string(),
-            })?;
+) -> Result<Refreshed, SiwcError> {
+    let failed = |code: &str, message: &str| SiwcError::RefreshFailed {
+        code: code.to_owned(),
+        message: message.to_owned(),
+    };
+    let refresh_token = account.refresh_token.as_deref().ok_or_else(|| {
+        failed(
+            "missing_refresh_token",
+            "No refresh token saved; sign in again",
+        )
+    })?;
 
     let form = [
         ("grant_type", "refresh_token"),
@@ -456,70 +524,72 @@ pub async fn refresh_account_tokens(
         ("resource", SIWC_RESOURCE),
     ];
 
-    let resp = http.post(SIWC_TOKEN_URL).form(&form).send().await?;
-    if !resp.status().is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        let parsed = serde_json::from_str::<TokenErrorResponse>(&body).ok();
-        let code = parsed
-            .as_ref()
-            .and_then(|p| p.error.clone())
-            .unwrap_or_else(|| "refresh_error".to_string());
-        let message = parsed.and_then(|p| p.error_description).unwrap_or(body);
+    let resp = http
+        .post(token_url)
+        .timeout(TOKEN_TIMEOUT)
+        .form(&form)
+        .send()
+        .await?;
+    let status = resp.status();
+    let body = resp.text().await?;
+    if !status.is_success() {
+        let (code, message) = oauth_error(&body);
         return Err(SiwcError::RefreshFailed { code, message });
     }
 
-    let tok: TokenResponse = resp.json().await?;
+    let value: Value = serde_json::from_str(&body)
+        .map_err(|_| failed("invalid_response", "Unreadable token response"))?;
+    let text = |name: &str| value[name].as_str().map(str::to_owned);
     let now = Utc::now();
-    let mut updated = account.clone();
-    updated.access_token = tok.access_token;
-    if let Some(new_rt) = tok.refresh_token {
-        updated.refresh_token = Some(new_rt);
-    }
-    if let Some(new_id) = tok.id_token {
-        updated.id_token = new_id;
-    }
-    if let Some(scope_str) = tok.scope {
-        let scopes: Vec<String> = scope_str.split_whitespace().map(String::from).collect();
-        updated.plan_usage_enabled = scopes.iter().any(|s| s == SIWC_PLAN_SCOPE);
-        updated.scopes = scopes;
-    }
-    updated.expires_at = now + Duration::seconds(tok.expires_in.unwrap_or(3600));
-    updated.earliest_refresh_at = tok
-        .earliest_refresh_at
-        .and_then(|ts| DateTime::<Utc>::from_timestamp(ts, 0));
-    updated.health = if updated.plan_usage_enabled {
-        AccountHealth::Ready
-    } else {
-        AccountHealth::NoPlanScope
-    };
-    updated.last_error = None;
-    updated.updated_at = now;
-    Ok(updated)
+    Ok(Refreshed {
+        access_token: text("access_token")
+            .ok_or_else(|| failed("invalid_response", "Token response had no access token"))?,
+        refresh_token: text("refresh_token"),
+        id_token: text("id_token"),
+        scopes: value["scope"]
+            .as_str()
+            .map(|s| s.split_whitespace().map(String::from).collect()),
+        expires_at: now
+            + Duration::seconds(
+                lenient_i64(&value["expires_in"])
+                    .unwrap_or(3600)
+                    .clamp(0, 31_536_000),
+            ),
+        earliest_refresh_at: lenient_i64(&value["earliest_refresh_at"])
+            .and_then(|ts| DateTime::<Utc>::from_timestamp(ts, 0)),
+    })
 }
 
-/// Revokes the account's refresh token at OpenAI before clearing local credentials.
-pub async fn revoke_account(http: &Client, account: &AccountProfile) {
-    if let Some(rt) = &account.refresh_token {
-        let form = [
-            ("token", rt.as_str()),
-            ("token_type_hint", "refresh_token"),
-            ("client_id", account.client_id.as_str()),
-        ];
-        // Local removal is complete. Bound the best-effort request instead
-        // of inheriting the much longer inference timeout.
-        let _ = http
-            .post(SIWC_REVOKE_URL)
-            .timeout(std::time::Duration::from_secs(3))
-            .form(&form)
-            .send()
-            .await;
-    }
+/// Revokes the account's refresh token at OpenAI. Returns false when that could
+/// not be confirmed.
+pub async fn revoke_account(http: &Client, revoke_url: &str, account: &AccountProfile) -> bool {
+    let Some(rt) = &account.refresh_token else {
+        return true;
+    };
+    let form = [
+        ("token", rt.as_str()),
+        ("token_type_hint", "refresh_token"),
+        ("client_id", account.client_id.as_str()),
+    ];
+    // Local removal is complete. Bound the best-effort request instead
+    // of inheriting the much longer inference timeout.
+    http.post(revoke_url)
+        .timeout(std::time::Duration::from_secs(3))
+        .form(&form)
+        .send()
+        .await
+        .is_ok_and(|r| r.status().is_success())
 }
 
 /// Fetches visible models (`visibility == "list"`) for a signed-in SIWC account.
-pub async fn fetch_models(http: &Client, access_token: &str) -> Result<Vec<ModelInfo>, SiwcError> {
+pub async fn fetch_models(
+    http: &Client,
+    models_url: &str,
+    access_token: &str,
+) -> Result<Vec<ModelInfo>, SiwcError> {
     let resp = http
-        .get(format!("{}/models", SIWC_RESOURCE))
+        .get(models_url)
+        .timeout(TOKEN_TIMEOUT)
         .bearer_auth(access_token)
         .send()
         .await?;
@@ -551,7 +621,7 @@ pub fn is_terminal_refresh_error(code: &str) -> bool {
             | "refresh_token_expired"
             | "refresh_token_invalidated"
             | "refresh_token_reused"
-            | "invalid_client"
+            | "missing_refresh_token"
     )
 }
 
@@ -594,7 +664,10 @@ mod tests {
         let limit = std::time::Duration::from_secs(4);
         let (attempted, finished) = tokio::join!(
             tokio::time::timeout(limit, listener.accept()),
-            tokio::time::timeout(limit, revoke_account(&http, &account))
+            tokio::time::timeout(
+                limit,
+                revoke_account(&http, crate::models::SIWC_REVOKE_URL, &account)
+            )
         );
         assert!(attempted.unwrap().is_ok());
         assert!(finished.is_ok(), "sign-out waited on stalled provider");

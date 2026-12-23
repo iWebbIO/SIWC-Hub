@@ -5,11 +5,61 @@ pub(super) fn model_name<'a>(requested: &'a str, available: &[&'a str]) -> &'a s
     if !requested.starts_with("claude-") && !matches!(requested, "sonnet" | "opus" | "haiku") {
         return requested;
     }
-    ["gpt-6.2-sol", "gpt-6.3-astra", "gpt-6.1-sol"]
-        .into_iter()
+    // Haiku carries Claude Code's background chores: spend the least on them.
+    let cheap: &[&str] = if requested.contains("haiku") {
+        &["gpt-6-luna", "gpt-5.6-luna"]
+    } else {
+        &[]
+    };
+    cheap
+        .iter()
+        .copied()
+        .chain(["gpt-6.2-sol", "gpt-6.3-astra", "gpt-6.1-sol"])
         .find(|name| available.contains(name))
         .or_else(|| available.first().copied())
         .unwrap_or("gpt-6.2-sol")
+}
+
+/// Stands in for content that cannot be forwarded. Claude Code replays the whole
+/// history each turn, so refusing one old block would fail every later request.
+fn note(what: &str) -> Value {
+    json!({"type":"input_text","text":format!("[SIWC Hub could not forward {what}]")})
+}
+
+fn document(block: &Value) -> Result<Value, &'static str> {
+    let source = &block["source"];
+    let title = block["title"].as_str().filter(|t| !t.is_empty());
+    let text = match (source["type"].as_str(), source["media_type"].as_str()) {
+        (Some("base64"), Some("application/pdf")) => {
+            let data = source["data"].as_str().ok_or("Missing document data")?;
+            let mut filename = title.unwrap_or("document").to_owned();
+            if !filename.to_ascii_lowercase().ends_with(".pdf") {
+                filename.push_str(".pdf");
+            }
+            return Ok(json!({"type":"input_file","filename":filename,
+                "file_data":format!("data:application/pdf;base64,{data}")}));
+        }
+        (Some("text"), _) => source["data"]
+            .as_str()
+            .ok_or("Missing document data")?
+            .to_owned(),
+        (Some("content"), _) => match &source["content"] {
+            Value::String(text) => text.clone(),
+            parts => parts
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|p| p["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        },
+        _ => return Ok(note("a document with an unsupported source")),
+    };
+    let text = match title {
+        Some(title) => format!("{title}\n{text}"),
+        None => text,
+    };
+    Ok(json!({"type":"input_text","text":text}))
 }
 
 fn image(block: &Value) -> Result<Value, &'static str> {
@@ -24,7 +74,8 @@ fn image(block: &Value) -> Result<Value, &'static str> {
             .as_str()
             .ok_or("Missing image URL")?
             .to_owned(),
-        _ => return Err("Unsupported image source"),
+        Some(_) => return Ok(note("an image with an unsupported source")),
+        None => return Err("Missing image source"),
     };
     Ok(json!({"type":"input_image","image_url":url}))
 }
@@ -42,8 +93,10 @@ fn tool_result(block: &Value) -> Result<Value, &'static str> {
                 parts.push(match item["type"].as_str() {
                     Some("text") => json!({"type":"input_text","text":item["text"]}),
                     Some("image") => image(item)?,
+                    Some("document") => document(item)?,
                     Some("tool_reference") => json!({"type":"input_text","text":item["tool_name"]}),
-                    _ => return Err("Unsupported tool_result content"),
+                    Some(kind) => note(&format!("a {kind} block")),
+                    None => return Err("Invalid tool_result content"),
                 });
             }
         }
@@ -100,6 +153,7 @@ fn append(input: &mut Vec<Value>, role: &str, content: &Value) -> Result<(), &'s
                 }
             }
             Some("image") if role == "user" => parts.push(image(block)?),
+            Some("document") if role == "user" => parts.push(document(block)?),
             Some("tool_use") if role == "assistant" => {
                 flush(&mut parts, input);
                 input.push(json!({"type":"function_call","call_id":block["id"].as_str().ok_or("Missing tool ID")?,
@@ -112,7 +166,11 @@ fn append(input: &mut Vec<Value>, role: &str, content: &Value) -> Result<(), &'s
                     "output":tool_result(block)?}));
             }
             Some("thinking" | "redacted_thinking") if role == "assistant" => (),
-            _ => return Err("Unsupported Messages content block"),
+            // A misplaced call or result would break their pairing upstream.
+            Some("tool_use" | "tool_result") | None => {
+                return Err("Unsupported Messages content block")
+            }
+            Some(kind) => parts.push(note(&format!("a {kind} block"))),
         }
     }
     flush(&mut parts, input);
@@ -175,10 +233,80 @@ pub(super) fn translate(
         body["parallel_tool_calls"] = json!(false);
     }
     if let Some(effort) = req["output_config"]["effort"].as_str() {
-        body["reasoning"] = json!({"effort":match effort {"max"|"xhigh"=>"high","low"|"medium"|"high"=>effort,_=>"medium"}});
+        // Capped at "high": higher levels spend noticeably more quota.
+        let effort = match effort {
+            "max" | "xhigh" => "high",
+            "low" | "medium" | "high" => effort,
+            _ => "medium",
+        };
+        body["reasoning"] = json!({"effort":effort});
     }
     if let Some(schema) = req["output_config"]["format"].get("schema") {
         body["text"] = json!({"format":{"type":"json_schema","name":"result","schema":schema}});
     }
     Ok(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(messages: Value) -> Value {
+        translate(&json!({"messages":messages}), "gpt-6.2-sol", None).unwrap()
+    }
+
+    #[test]
+    fn documents_become_files_and_text() {
+        let pdf = json!({"type":"document","title":"spec",
+            "source":{"type":"base64","media_type":"application/pdf","data":"QUJD"}});
+        let text = json!({"type":"document",
+            "source":{"type":"text","media_type":"text/plain","data":"plain"}});
+        let body = run(json!([
+            {"role":"user","content":[pdf, text]},
+            {"role":"assistant","content":[{"type":"tool_use","id":"a","name":"Read","input":{}}]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":[pdf]}]}
+        ]));
+        let file = json!({"type":"input_file","filename":"spec.pdf",
+            "file_data":"data:application/pdf;base64,QUJD"});
+        assert_eq!(body["input"][0]["content"][0], file);
+        assert_eq!(body["input"][0]["content"][1]["text"], "plain");
+        assert_eq!(body["input"][2]["output"][0], file);
+    }
+
+    #[test]
+    fn unknown_history_blocks_become_notes() {
+        let body = run(json!([
+            {"role":"assistant","content":[{"type":"server_tool_use","id":"s"}]},
+            {"role":"user","content":[{"type":"container_upload"},
+                {"type":"image","source":{"type":"file","file_id":"f"}}]}
+        ]));
+        assert!(body["input"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("server_tool_use"));
+        assert_eq!(body["input"][1]["content"][0]["type"], "input_text");
+        assert_eq!(body["input"][1]["content"][1]["type"], "input_text");
+        let misplaced = json!({"messages":[{"role":"user","content":[{"type":"tool_use"}]}]});
+        assert!(translate(&misplaced, "m", None).is_err());
+    }
+
+    #[test]
+    fn haiku_goes_to_the_cheapest_model() {
+        let all = ["gpt-6.2-sol", "gpt-5.6-luna", "gpt-6-luna"];
+        assert_eq!(model_name("claude-haiku-4-5", &all), "gpt-6-luna");
+        assert_eq!(model_name("haiku", &all[..2]), "gpt-5.6-luna");
+        assert_eq!(model_name("haiku", &all[..1]), "gpt-6.2-sol");
+        assert_eq!(model_name("claude-opus-5", &all), "gpt-6.2-sol");
+        assert_eq!(model_name("gpt-test", &all), "gpt-test");
+    }
+
+    #[test]
+    fn efforts_above_high_are_capped() {
+        for effort in ["xhigh", "max"] {
+            let req = json!({"output_config":{"effort":effort},
+                "messages":[{"role":"user","content":"hi"}]});
+            let body = translate(&req, "m", None).unwrap();
+            assert_eq!(body["reasoning"]["effort"], "high");
+        }
+    }
 }
