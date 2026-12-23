@@ -72,7 +72,7 @@ and publish nothing.
 
 ## How a release is assembled
 
-`.github/workflows/build.yml` (the only workflow) does it in one run:
+`.github/workflows/build.yml` does it, with macOS following in `macos.yml`:
 
 1. `plan` decides the channel and version once, and whether the run
    publishes (only `main` and `v*` tags do). `test` runs the frontend type
@@ -85,12 +85,14 @@ and publish nothing.
    stable across releases.
 3. `publish` runs when the tests passed. It writes `latest.json` from the
    staged signatures with `scripts/updater-manifest.mjs`, which refuses a
-   manifest without Windows and Linux. macOS is optional: if GitHub has no
-   runner for it, or its build fails, the release has no macOS files and
-   installed macOS copies get no update until a later release. It then clears the previous nightly's assets when the channel is
+   manifest without Windows and Linux. It then clears the previous nightly's assets when the channel is
    nightly (stable tags are immutable), and publishes everything in the
    one release. The release body becomes the feed's `notes`, shown in
    the app's update dialog.
+4. `publish` starts `.github/workflows/macos.yml`, which builds macOS in a
+   run of its own and adds its files and `darwin-aarch64` feed entry to the
+   release. macOS is optional: if GitHub has no runner for it, only that run
+   fails, and installed macOS copies get no update until a later release.
 
 ## Cutting a stable release
 

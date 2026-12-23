@@ -1,0 +1,170 @@
+# The macOS build, started by build.yml after it has published a release. It is
+# separate so that a missing macOS runner never fails that run: this one adds
+# the macOS files and their update-feed entry to the release when it can.
+
+name: macOS
+run-name: macOS ${{ inputs.version }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: stable or nightly
+        required: true
+      version:
+        description: Version already published
+        required: true
+      tag:
+        description: Release tag to add to
+        required: true
+      sha:
+        description: Commit that was published
+        required: true
+
+permissions:
+  contents: read
+
+# A newer nightly replaces the one still waiting for a runner.
+concurrency:
+  group: macos-${{ inputs.tag }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.sha }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build and sign
+        shell: bash
+        env:
+          CHANNEL: ${{ inputs.channel }}
+          VERSION: ${{ inputs.version }}
+          STABLE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          STABLE_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          NIGHTLY_KEY: ${{ secrets.NIGHTLY_TAURI_SIGNING_PRIVATE_KEY }}
+          NIGHTLY_PASSWORD: ${{ secrets.NIGHTLY_TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -eo pipefail
+          if [ "$CHANNEL" = "stable" ]; then
+            export TAURI_SIGNING_PRIVATE_KEY="$STABLE_KEY"
+            export TAURI_SIGNING_PRIVATE_KEY_PASSWORD="$STABLE_PASSWORD"
+          else
+            export TAURI_SIGNING_PRIVATE_KEY="$NIGHTLY_KEY"
+            export TAURI_SIGNING_PRIVATE_KEY_PASSWORD="$NIGHTLY_PASSWORD"
+          fi
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            echo "::error::the $CHANNEL signing key is not set"
+            exit 1
+          fi
+          # The stable config, plus the nightly overlay and version.
+          node -e '
+            const fs = require("fs");
+            const read = (f) => JSON.parse(fs.readFileSync("src-tauri/" + f, "utf8"));
+            let out = read("tauri.conf.json");
+            if (process.env.CHANNEL === "nightly") {
+              const over = read("tauri.nightly.conf.json");
+              out = { ...out, ...over, version: process.env.VERSION,
+                plugins: { ...out.plugins, ...over.plugins },
+                bundle: { ...out.bundle, ...over.bundle } };
+            }
+            out.bundle.createUpdaterArtifacts = true;
+            fs.mkdirSync("src-tauri/target", { recursive: true });
+            fs.writeFileSync("src-tauri/target/release-tauri.conf.json", JSON.stringify(out, null, 2));
+          '
+          rm -rf src-tauri/target/release/bundle
+          npm run tauri -- build --config src-tauri/target/release-tauri.conf.json
+
+      - name: Stage assets
+        shell: bash
+        run: |
+          # No `set -u`: macOS ships bash 3.2.
+          set -eo pipefail
+          shopt -s nullglob
+          bundle=src-tauri/target/release/bundle
+          mkdir staged
+          dmg=( "$bundle"/dmg/*.dmg )
+          [ "${#dmg[@]}" -eq 1 ] || { echo "::error::expected one dmg"; exit 1; }
+          cp "${dmg[0]}" staged/SIWC-Hub-aarch64.dmg
+          # The update archive is the one its .sig sits beside.
+          arc=""
+          for f in "$bundle"/macos/*.app.tar.gz; do
+            if [ -f "$f.sig" ]; then arc="$f"; fi
+          done
+          [ -n "$arc" ] || { echo "::error::no signed .app.tar.gz"; exit 1; }
+          cp "$arc" staged/SIWC-Hub-aarch64.app.tar.gz
+          cp "$arc.sig" staged/SIWC-Hub-aarch64.app.tar.gz.sig
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: staged-macos
+          path: staged/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Add to the release
+    needs: build
+    runs-on: ubuntu-latest
+    # Shared with the other workflow's publish job: a macOS upload must not
+    # overlap a newer release, or its older update feed would win.
+    concurrency:
+      group: release-${{ inputs.tag }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.sha }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: staged-macos
+          path: artifacts
+
+      - name: Upload and extend the update feed
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir feed
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern latest.json --dir feed
+          # The rolling nightly may have moved on while this waited.
+          published="$(node -p "require('./feed/latest.json').version")"
+          if [ "$published" != "$VERSION" ]; then
+            echo "::notice::the release is now $published; $VERSION is out of date"
+            exit 0
+          fi
+          node scripts/updater-manifest.mjs --add feed/latest.json "$TAG" "$GITHUB_REPOSITORY" artifacts > latest.json
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber artifacts/*
+          # The feed last, so it never names a file that is not there yet.
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber latest.json

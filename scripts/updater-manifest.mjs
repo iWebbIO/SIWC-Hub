@@ -31,9 +31,9 @@ export const UPDATE_ASSETS = {
   "SIWC-Hub-aarch64.app.tar.gz": ["darwin-aarch64"],
 };
 
-// Windows and Linux must be in the feed. macOS is left out when GitHub had no
-// runner for it or its build failed; installed macOS copies are offered nothing
-// until a release includes it again.
+// Windows and Linux must be in the feed. macOS builds separately (macos.yml) and
+// is added with `--add` when it arrives; until then installed macOS copies are
+// offered nothing.
 export const REQUIRED_PLATFORMS = ["windows-x86_64", "linux-x86_64"];
 
 const OWNER_REPO = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
@@ -71,14 +71,7 @@ export function updaterManifest({
     throw new Error(`unknown channel: ${channel}`);
   }
   if (!OWNER_REPO.test(repo ?? "")) throw new Error(`not an owner/repo: ${repo}`);
-  const platforms = {};
-  for (const [name, signature] of Object.entries(sigs)) {
-    if (!Object.hasOwn(UPDATE_ASSETS, name)) continue;
-    const text = String(signature).trim();
-    if (!text) throw new Error(`${name}.sig is empty`);
-    const url = `https://github.com/${repo}/releases/download/${release}/${encodeURIComponent(name)}`;
-    for (const key of UPDATE_ASSETS[name]) platforms[key] = { signature: text, url };
-  }
+  const platforms = platformEntries(sigs, repo, release);
   for (const key of REQUIRED_PLATFORMS) {
     if (!platforms[key]) throw new Error(`no signed update for ${key}`);
   }
@@ -91,7 +84,42 @@ export function updaterManifest({
   };
 }
 
+function platformEntries(sigs, repo, release) {
+  const platforms = {};
+  for (const [name, signature] of Object.entries(sigs)) {
+    if (!Object.hasOwn(UPDATE_ASSETS, name)) continue;
+    const text = String(signature).trim();
+    if (!text) throw new Error(`${name}.sig is empty`);
+    const url = `https://github.com/${repo}/releases/download/${release}/${encodeURIComponent(name)}`;
+    for (const key of UPDATE_ASSETS[name]) platforms[key] = { signature: text, url };
+  }
+  return platforms;
+}
+
+/// An existing manifest with the platforms in `sigs` added.
+export function addPlatforms(manifest, { tag, repo, sigs }) {
+  if (!OWNER_REPO.test(repo ?? "")) throw new Error(`not an owner/repo: ${repo}`);
+  const added = platformEntries(sigs, repo, tag);
+  if (!Object.keys(added).length) throw new Error("no signed update to add");
+  return { ...manifest, platforms: { ...manifest.platforms, ...added } };
+}
+
+function readSigs(dir) {
+  const sigs = {};
+  for (const file of readdirSync(dir).filter((f) => f.endsWith(".sig"))) {
+    sigs[file.slice(0, -".sig".length)] = readFileSync(join(dir, file), "utf8");
+  }
+  return sigs;
+}
+
 function main(argv) {
+  if (argv[0] === "--add") {
+    const [, file, tag, repo, dir] = argv;
+    const manifest = JSON.parse(readFileSync(file, "utf8"));
+    const next = addPlatforms(manifest, { tag, repo, sigs: readSigs(dir) });
+    process.stdout.write(`${JSON.stringify(next, null, 2)}\n`);
+    return;
+  }
   const nightly = argv[0] === "--nightly";
   const [first, repo, dir] = nightly ? argv.slice(1) : argv;
   if (!first || !repo || !dir) {
@@ -99,10 +127,7 @@ function main(argv) {
     console.error("       node scripts/updater-manifest.mjs --nightly <version> <owner/repo> <sig-dir>");
     process.exit(2);
   }
-  const sigs = {};
-  for (const file of readdirSync(dir).filter((f) => f.endsWith(".sig"))) {
-    sigs[file.slice(0, -".sig".length)] = readFileSync(join(dir, file), "utf8");
-  }
+  const sigs = readSigs(dir);
   // Release notes shown in the app's update dialog: the publish job passes
   // the release body in SIWC_UPDATE_NOTES; a release-notes/<tag>.md beside the
   // workflow also works for hand-cut releases.
