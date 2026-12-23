@@ -160,6 +160,9 @@ jobs:
     needs: plan
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
+    # macOS runners are often unavailable. Its job never fails the run, and the
+    # release goes out without the macOS files when it did not deliver them.
+    continue-on-error: ${{ matrix.os == 'macos-latest' }}
     strategy:
       fail-fast: false
       matrix:
@@ -364,7 +367,12 @@ jobs:
   publish:
     name: Publish release
     needs: [plan, test, build]
-    if: needs.plan.outputs.publish == 'true'
+    # Runs whatever became of the build matrix, so a missing macOS runner does
+    # not skip it. A failed Windows or Linux build still publishes nothing: the
+    # feed step refuses to continue without their signed updates.
+    if: >-
+      !cancelled() && needs.plan.result == 'success' && needs.test.result == 'success'
+      && needs.plan.outputs.publish == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -403,7 +411,7 @@ jobs:
 
           Installed copies update themselves: SIWC Hub checks this release on launch and every 2 hours, verifies the download, and installs it on your click.
 
-          Downloads are available for Windows (.exe/.msi), Linux (.AppImage/.deb/.rpm) and macOS (.dmg)."
+          Downloads are available for Windows (.exe/.msi), Linux (.AppImage/.deb/.rpm) and, when its build ran, macOS (.dmg)."
             if [ -s "release-notes/$TAG.md" ]; then
               body="$(cat "release-notes/$TAG.md")"
             fi
@@ -413,7 +421,7 @@ jobs:
 
           This build is $VERSION, from commit $SHA, and may be unstable. Installed nightly copies update themselves to the next nightly; use a tagged stable release for day-to-day use.
 
-          Downloads are available for Windows (.exe/.msi), Linux (.AppImage/.deb/.rpm) and macOS (.dmg)."
+          Downloads are available for Windows (.exe/.msi), Linux (.AppImage/.deb/.rpm) and, when its build ran, macOS (.dmg)."
           fi
 
           {

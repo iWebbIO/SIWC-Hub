@@ -83,9 +83,11 @@ and publish nothing.
    `.dmg` manual downloads; nightly Windows builds NSIS only, since the
    MSI bundler rejects prerelease versions). Version-free names keep the feed's URLs
    stable across releases.
-3. `publish` runs only when the tests and every build passed. It writes `latest.json` from the staged signatures with
-   `scripts/updater-manifest.mjs` (it refuses a manifest missing any
-   platform), clears the previous nightly's assets when the channel is
+3. `publish` runs when the tests passed. It writes `latest.json` from the
+   staged signatures with `scripts/updater-manifest.mjs`, which refuses a
+   manifest without Windows and Linux. macOS is optional: if GitHub has no
+   runner for it, or its build fails, the release has no macOS files and
+   installed macOS copies get no update until a later release. It then clears the previous nightly's assets when the channel is
    nightly (stable tags are immutable), and publishes everything in the
    one release. The release body becomes the feed's `notes`, shown in
    the app's update dialog.

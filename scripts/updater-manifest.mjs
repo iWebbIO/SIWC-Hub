@@ -31,14 +31,10 @@ export const UPDATE_ASSETS = {
   "SIWC-Hub-aarch64.app.tar.gz": ["darwin-aarch64"],
 };
 
-// Every installable platform must be in the feed. A release publishes only
-// when all three OS builds passed, and the app on a missing platform would
-// otherwise silently stop being offered updates.
-export const REQUIRED_PLATFORMS = [
-  "windows-x86_64",
-  "linux-x86_64",
-  "darwin-aarch64",
-];
+// Windows and Linux must be in the feed. macOS is left out when GitHub had no
+// runner for it or its build failed; installed macOS copies are offered nothing
+// until a release includes it again.
+export const REQUIRED_PLATFORMS = ["windows-x86_64", "linux-x86_64"];
 
 const OWNER_REPO = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 
@@ -46,7 +42,7 @@ const OWNER_REPO = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 /// Stable: `tag` is vX.Y.Z. Nightly: `channel: 'nightly'` and `version` is the
 /// nightly version string; its files live under the rolling `nightly` tag.
 /// Throws on anything that would make a manifest point somewhere else, or
-/// miss a platform.
+/// miss a required platform.
 export function updaterManifest({
   channel = "stable",
   tag,

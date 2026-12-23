@@ -127,12 +127,17 @@ pub async fn update_check(app: AppHandle) -> Result<Check, String> {
             available: None,
         });
     }
-    let update = app
-        .updater()
-        .map_err(|e| e.to_string())?
-        .check()
-        .await
-        .map_err(|e| format!("couldn't check for updates: {e}"))?;
+    let update = app.updater().map_err(|e| e.to_string())?.check().await;
+    let update = match update {
+        Ok(update) => update,
+        // A release without a build for this platform (macOS, when CI had no
+        // runner) has nothing to offer; it is not a failed check.
+        Err(
+            tauri_plugin_updater::Error::TargetNotFound(_)
+            | tauri_plugin_updater::Error::TargetsNotFound(_),
+        ) => None,
+        Err(e) => return Err(format!("couldn't check for updates: {e}")),
+    };
     let Some(update) = update else {
         remember_page(None);
         return Ok(Check {
