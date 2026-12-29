@@ -485,7 +485,14 @@ async fn exhausted(state: &AppState, messages: bool, hit_limit: bool) -> Option<
         _ => (
             StatusCode::SERVICE_UNAVAILABLE,
             "no_available_accounts",
-            "No ChatGPT account is ready. Open SIWC Hub to see why.".to_owned(),
+            if pool.retry_at.is_some() {
+                format!(
+                    "No ChatGPT account can be used right now. SIWC Hub tries again in {} min.",
+                    wait.div_ceil(60)
+                )
+            } else {
+                "Every ChatGPT account needs you to sign in again. Open SIWC Hub, then Accounts, and choose Reconnect.".to_owned()
+            },
         ),
     };
     let mut response = error(messages, status, code, &message);

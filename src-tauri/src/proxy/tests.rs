@@ -668,6 +668,24 @@ async fn only_a_dead_refresh_token_disconnects_an_account() {
 }
 
 #[tokio::test]
+async fn an_unusable_pool_says_whether_to_sign_in_or_wait() {
+    let f = fixture(Router::new()).await;
+    for a in f.state.accounts.write().await.iter_mut() {
+        a.require_sign_in(Utc::now(), "invalid_grant".into());
+    }
+    let response = ask(&f, "responses", false).await;
+    assert_eq!(response.status(), 503);
+    assert!(response.headers().get("retry-after").is_none());
+    assert!(response.text().await.unwrap().contains("choose Reconnect"));
+    f.state.accounts.write().await[0].health = AccountHealth::Ready;
+    f.state.accounts.write().await[0].on_auth_trouble(Utc::now(), "offline".into());
+    let response = ask(&f, "responses", false).await;
+    assert_eq!(response.status(), 503);
+    assert!(response.headers().get("retry-after").is_some());
+    assert!(response.text().await.unwrap().contains("tries again in"));
+}
+
+#[tokio::test]
 async fn nothing_cuts_a_pause_short_or_slips_past_it() {
     let f = fixture(Router::new()).await;
     let early = Utc::now();
